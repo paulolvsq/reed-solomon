@@ -327,8 +327,10 @@ class ReedSolomon:
           advance, which turns this bound into @f$r + 1 + f - L@f$.
 
         All rows advance together. A row with @f$f@f$ erasures joins at step
-        @f$f@f$, because its first @f$f@f$ syndromes bring nothing new. Rows are
-        sorted, so those that have joined are always the first ones.
+        @f$f@f$: its positions are known, but not its @f$f@f$ error values, and as
+        many syndromes are used up by these unknowns. Only the following ones can
+        contradict the recurrence and reveal other errors. Rows are sorted, so those
+        that have joined are always the first ones.
 
         @param syndromes Syndromes, one row per codeword.
         @param erased Erased bytes, of shape `(rows, n)`. Rows must be sorted by
@@ -404,6 +406,11 @@ def _run_batches(work: Callable[[slice], None], count: int, progress: Progress |
     @param count Total number of rows.
     @param progress Optional function called after each batch, in the calling thread.
     """
+    if 0 < count <= _BATCH:  # Starting threads would take longer than the work.
+        work(slice(0, count))
+        if progress is not None:
+            progress(1)
+        return
     batches = [slice(start, min(start + _BATCH, count)) for start in range(0, count, _BATCH)]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         for done, _ in enumerate(pool.map(work, batches), start=1):

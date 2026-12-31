@@ -138,8 +138,15 @@ class Metadata:
         @return The validated metadata.
         @throws ValueError If the text is not valid metadata.
         """
+        fields = json.loads(text)
+        if not isinstance(fields, dict):
+            raise ValueError("invalid metadata: a JSON object is expected")
+        # Checked first, because another version may have fields unknown here.
+        version = fields.get("version", FORMAT_VERSION)
+        if version != FORMAT_VERSION:
+            raise ValueError(f"unsupported format version: {version}")
         try:
-            return cls(**json.loads(text))
+            return cls(**fields)
         except TypeError as error:
             raise ValueError(f"invalid metadata: {error}") from error
 

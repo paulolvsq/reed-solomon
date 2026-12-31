@@ -323,6 +323,15 @@ def test_progress_is_reported(monkeypatch):
     assert shares == [0.25, 0.5, 0.75, 1]
 
 
+def test_small_inputs_start_no_thread(monkeypatch):
+    """@test A single batch is processed directly, with the same progress reports."""
+    monkeypatch.setattr(codec, "ThreadPoolExecutor", None)  # Any use would fail.
+    code, shares = ReedSolomon(20, 10), []
+    words = code.encode_blocks(np.zeros((90, 10), dtype=np.uint8), progress=shares.append)
+    assert not code.decode_blocks(words, progress=shares.append).failed.any()
+    assert shares == [1, 1]
+
+
 def test_no_codeword_at_all():
     """@test Empty input gives empty output."""
     code = ReedSolomon(20, 10)

@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `make docs`: Doxygen, output in `docs/html`. It must print no warning. The README is included through `docs/mainpage.dox`, because Doxygen 1.18 crashes at random, mostly on direct Markdown input. Run it again if that happens; 1.19 is fixed.
 - `make demo`: end-to-end run, output in `demo_output`
 
-The README image `docs/images/overview.png` is a copy of `demo_output/overview.png`.
+The README image `docs/images/overview.png` is a copy of `demo_output/overview.png`. `tests/test_readme.py` runs the Python examples and recomputes the worked example and the failure risks: update both together.
 
 ## Architecture
 
@@ -25,7 +25,7 @@ Conventions that span several files:
 - `Interleaver` sorts SplitMix64 outputs and inverts them instead of calling `argsort`. The order must stay exactly the same.
 - `protection` stores the image unchanged, with parity as extra pixel rows below it. Zeros that complete the last codeword are not stored.
 - The layout is a file format. `Interleaver` uses SplitMix64 instead of NumPy's generators to stay stable, and `test_format_is_frozen` pins the result. An intentional change requires a new `FORMAT_VERSION`.
-- Beyond its limit the decoder can return a wrong but valid codeword. `RepairResult.identical` (SHA-256) is the only proof of success.
+- Beyond its limit the decoder can return a wrong but valid codeword. `RepairResult.identical` (SHA-256) is the only proof of success. The risk of failure grows with the number of codewords, so a rate measured on a small image does not hold for a photo.
 - Optional `Metadata` fields such as `icc_profile` need a default value, so that older `.json` files stay readable.
 - Commands call `_check_outputs` before any work: outputs never replace an input, and other files only with `--force`.
 

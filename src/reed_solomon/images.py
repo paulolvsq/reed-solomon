@@ -37,7 +37,8 @@ def load_pixels(path: Path) -> Bytes:
     @brief Read an image as raw pixels.
 
     Palette and 1-bit images are expanded without loss, and the EXIF rotation is
-    applied. These decoded pixels are the reference that gets protected.
+    applied. If the file declares one color as transparent, an alpha channel is
+    added. These decoded pixels are the reference that gets protected.
 
     @param path Any image format that Pillow can read.
     @return `uint8` array of shape `(height, width, channels)`.
@@ -51,8 +52,10 @@ def load_pixels(path: Path) -> Bytes:
         if getattr(file, "is_animated", False) and file.format != "MPO":
             raise ValueError(f"{path}: animated or multi-page images are not supported")
         image = ImageOps.exif_transpose(file)
-    if image.mode == "P":
-        image = image.convert("RGBA" if "transparency" in image.info else "RGB")
+    if "transparency" in image.info and image.mode in ("1", "L", "P", "RGB"):
+        image = image.convert("LA" if image.mode in ("1", "L") else "RGBA")
+    elif image.mode == "P":
+        image = image.convert("RGB")
     elif image.mode == "1":
         image = image.convert("L")
     if image.mode not in _MODES.values():
@@ -98,6 +101,23 @@ def match_channels(pixels: Bytes, channels: int) -> Bytes:
     return pixels[:, :, :channels]
 
 
+def erased_pixels(pixels: Bytes, channels: int) -> Mask | None:
+    """
+    @brief Find the pixels removed with the eraser of an image editor.
+
+    When the protected image has no alpha channel, a pixel that is not fully opaque
+    was necessarily altered. Its position is therefore known.
+
+    @param pixels Pixels as loaded, before match_channels().
+    @param channels Number of channels of the protected image.
+    @return Boolean mask `(height, width)`, or `None` if nothing was erased.
+    """
+    if channels not in (1, 3) or pixels.shape[2] not in (2, 4):
+        return None
+    erased: Mask = pixels[:, :, -1] < 255
+    return erased if erased.any() else None
+
+
 def save_pixels(path: Path, pixels: Bytes, color_profile: bytes | None = None) -> None:
     """
     @brief Write pixels to a PNG file.
@@ -121,11 +141,14 @@ def save_pixels(path: Path, pixels: Bytes, color_profile: bytes | None = None) -
 def load_mask(path: Path) -> Mask:
     """
     @brief Read a damage mask.
-    @param path Image where destroyed pixels are not black.
+    @param path Image where destroyed pixels are neither black nor fully transparent.
     @return Boolean array of shape `(height, width)`.
     """
     with _open(path) as file:
-        return np.array(file.convert("L")) > 0
+        pixels = np.array(file.convert("RGBA"))
+    # A transparent pixel can hide any color: only its transparency counts.
+    mask: Mask = pixels[:, :, :3].any(axis=2) & (pixels[:, :, 3] > 0)
+    return mask
 
 
 def save_mask(path: Path, mask: Mask) -> None:
@@ -168,11 +191,18 @@ def sample_image(size: int = 256) -> Bytes:
 def side_by_side(panels: list[tuple[str, Bytes]]) -> Bytes:
     """
     @brief Assemble captioned images into one picture.
+
+    Large images are reduced, all by the same factor, to about 1000 pixels at most.
+
     @param panels Caption and pixels of each image, from left to right.
     @return RGB pixels.
     """
     margin, caption_height = 16, 28
-    images = [(caption, _to_image(pixels).convert("RGB")) for caption, pixels in panels]
+    largest = max(max(pixels.shape[:2]) for _, pixels in panels)
+    factor = -(-largest // 1000)
+    images = [
+        (caption, _to_image(pixels).convert("RGB").reduce(factor)) for caption, pixels in panels
+    ]
     width = sum(image.width + margin for _, image in images) + margin
     height = max(image.height for _, image in images) + caption_height + margin
     canvas = Image.new("RGB", (width, height), "white")

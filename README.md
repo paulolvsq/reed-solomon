@@ -19,7 +19,7 @@ pip install -e .
 reed-solomon demo
 ```
 
-The demo draws a planet, protects it, destroys 35% of the result and rebuilds the original. Open `demo_output/overview.png` to see each step. It takes about a second and ends with:
+The demo draws a planet, protects it, destroys 30% of the result and rebuilds the original. Open `demo_output/overview.png` to see each step. It takes about a second and ends with:
 
 ```text
 SUCCESS: the restored image is identical to the original (SHA-256 match)
@@ -37,10 +37,10 @@ reed-solomon demo --fraction 0.6       # too much damage: the failure is reporte
 
 Large photos work too. The time grows with the number of pixels, and all processor cores are used. As an example, on a 12-core Mac:
 
-| Image | Protect | Repair (35% known damage) | Memory |
+| Image | Protect | Repair (30% known damage) | Memory |
 |---|---|---|---|
-| 1.5 megapixels | 0.6 s | 2.3 s | 0.6 GB |
-| 12 megapixels | 5 s | 19 s | 1.9 GB |
+| 1.5 megapixels | 0.6 s | 2.4 s | 0.6 GB |
+| 12 megapixels | 5 s | 19 s | 2.1 GB |
 
 ## Step by step
 
@@ -49,19 +49,40 @@ Large photos work too. The time grows with the number of pixels, and all process
 reed-solomon protect photo.png protected.png
 
 # 2. Destroy part of it. Also writes damaged.mask.png.
-reed-solomon damage protected.png damaged.png --fraction 0.35
+reed-solomon damage protected.png damaged.png --fraction 0.3
 
 # 3. Rebuild the original.
 reed-solomon repair damaged.png restored.png --metadata protected.json --mask damaged.mask.png
 ```
 
-You can replace step 2 with any image editor: paint over up to about 15% of `protected.png`, keep its size, save it as PNG, and run `repair` without `--mask`. It does not matter if the editor adds an alpha channel or saves a grayscale image as RGB. Avoid this with partly transparent originals, because editors may alter the colors of transparent pixels.
+You can replace step 2 with any image editor: paint over up to about 12% of `protected.png`, keep its size, save it as PNG, and run `repair` without `--mask`. If you use an eraser that leaves transparent pixels, `repair` knows where the damage is, and you can erase up to about 30%. It does not matter if the editor adds an alpha channel or saves a grayscale image as RGB. Avoid this with partly transparent originals, because editors may alter the colors of transparent pixels.
 
 `protect`, `damage` and `repair` never overwrite an existing file, unless you add `--force`. `demo` replaces its own earlier results. No command ever overwrites its input files.
 
 `repair` exits with status 0 only if the result is identical to the original. Run `reed-solomon <command> --help` for all options.
 
 ### From Python
+
+Protect and repair pixels held in a NumPy array:
+
+```python
+import numpy as np
+
+from reed_solomon import protect, repair
+
+original = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+protected, metadata = protect(original)
+
+mask = np.zeros(protected.shape[:2], dtype=bool)  # True where a pixel is destroyed.
+mask[10:50, 5:60] = True
+protected[mask] = 0
+
+result = repair(protected, metadata, mask)
+assert result.identical  # Always check it: a repair can fail.
+assert np.array_equal(result.pixels, original)
+```
+
+Or use the codec alone, on any bytes:
 
 ```python
 from reed_solomon import ReedSolomon
@@ -136,12 +157,21 @@ A hole in an image destroys many neighbouring bytes. If they belonged to the sam
 
 The default code is RS(255, 127), with 128 parity bytes per codeword. The protected image is about twice as large as the original.
 
-| | Limit per codeword | Reliable for a whole image |
+| | Limit per codeword | Recommended maximum |
 |---|---|---|
-| Damage at known positions | 128 of 255 bytes (50%) | about 35% |
-| Damage at unknown positions | 64 of 255 bytes (25%) | about 15% |
+| Damage at known positions | 128 of 255 bytes (50%) | 30% of the pixels |
+| Damage at unknown positions | 64 of 255 bytes (25%) | 12% of the pixels |
 
-The second column is lower because the damage is not spread perfectly evenly, and one unlucky codeword is enough to spoil the image. For the demo image, the estimated risk of failure is about 0.04% at 35% known damage and 1.4% at 15% unknown damage. It then rises quickly: about 46% at 40% known damage.
+The recommended values are lower because the damage is not spread perfectly evenly, and one unlucky codeword is enough to spoil the image. The more codewords an image has, the more likely an unlucky one becomes. Estimated risk of failure:
+
+| Damage | 256 × 256 image (1,549 codewords) | 12-megapixel photo (283,465 codewords) |
+|---|---|---|
+| 30%, known positions | below 0.001% | below 0.001% |
+| 35%, known positions | 0.04% | 6.5% |
+| 12%, unknown positions | below 0.001% | 0.08% |
+| 15%, unknown positions | 1.4% | 92% |
+
+These figures assume that each byte is destroyed independently. Real damage is often slightly more favorable. A failure is always reported, never hidden.
 
 Erasing the original picture entirely is a special case. Each codeword loses exactly its 127 data bytes, so 128 parity bytes always suffice.
 
@@ -189,7 +219,7 @@ The code is documented with [Doxygen](https://www.doxygen.nl). Install it with `
 
 ### Tests
 
-The tests run on every push through GitHub Actions. They include:
+The tests run through GitHub Actions on every pull request and every push to `main`, on Linux, macOS and Windows. They include:
 
 - every product and every triple of field elements, checked exhaustively;
 - comparison with published QR codes and with the independent library [`reedsolo`](https://pypi.org/project/reedsolo/);

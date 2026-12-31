@@ -7,6 +7,7 @@ Damaged pixels get random values here, which is harsher than a flat colour.
 
 import hashlib
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -161,6 +162,15 @@ def test_invalid_metadata_is_rejected(protected, change):
     fields = json.loads(protected[1].to_json()) | change
     with pytest.raises(ValueError):
         Metadata.from_json(json.dumps(fields))
+
+
+def test_future_version_is_named(protected):
+    """@test A newer file is reported as such, even if it has unknown fields."""
+    fields = json.loads(protected[1].to_json()) | {"version": 2, "novelty": 1}
+    with pytest.raises(ValueError, match="unsupported format version: 2"):
+        Metadata.from_json(json.dumps(fields))
+    with pytest.raises(ValueError, match="unsupported format version: 2"):
+        replace(protected[1], version=2)  # Same check without a file.
 
 
 def test_metadata_that_is_not_an_object_is_rejected():

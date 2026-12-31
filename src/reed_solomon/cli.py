@@ -6,6 +6,7 @@
 - 0: success. For `repair` and `demo`, the image is identical to the original.
 - 1: the image could not be rebuilt exactly.
 - 2: invalid arguments or files, or an output file that already exists.
+- 130: interrupted with Ctrl+C.
 """
 
 import argparse
@@ -13,9 +14,12 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
+import numpy as np
+
 from .codec import Progress
 from .damage import KINDS, apply_damage, damage_mask, original_area_mask
 from .images import (
+    erased_pixels,
     load_color_profile,
     load_mask,
     load_pixels,
@@ -114,7 +118,14 @@ def _repair(args: argparse.Namespace) -> int:
     _check_outputs([args.output], inputs, args.force)
     metadata = Metadata.from_json(args.metadata.read_text(encoding="utf-8"))
     mask = load_mask(args.mask) if args.mask else None
-    pixels = match_channels(load_pixels(args.image), metadata.channels)
+    pixels = load_pixels(args.image)
+    erased = erased_pixels(pixels, metadata.channels)
+    if erased is not None:
+        print(f"{erased.mean():.1%} of the pixels are transparent: treated as destroyed")
+        if mask is not None and mask.shape != erased.shape:
+            raise ValueError("the mask and the image have different sizes")
+        mask = erased if mask is None else np.logical_or(mask, erased)
+    pixels = match_channels(pixels, metadata.channels)
     result = repair(pixels, metadata, mask, progress=_progress("Repairing"))
     save_pixels(args.output, result.pixels, metadata.color_profile)
     print(f"{'Restored' if result.identical else 'Incomplete'} image: {args.output}")
@@ -142,7 +153,7 @@ def _demo(args: argparse.Namespace) -> int:
     else:
         fraction = args.fraction
         if fraction is None:
-            fraction = 0.15 if args.blind else 0.35
+            fraction = 0.12 if args.blind else 0.30
         mask = damage_mask(protected.shape[:2], fraction, args.kind, args.seed)
     damaged = apply_damage(protected, mask)
     known_mask = None if args.blind else mask
@@ -216,7 +227,7 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("output", type=Path, help="damaged image (.png)")
     command.add_argument("--kind", choices=KINDS, default="rectangle", help="shape of the damage")
     command.add_argument(
-        "--fraction", type=float, default=0.35, help="share to destroy, 0 to 1 (default: 0.35)"
+        "--fraction", type=float, default=0.30, help="share to destroy, 0 to 1 (default: 0.30)"
     )
     command.add_argument("--seed", type=int, default=0, help="position seed (default: 0)")
     command.set_defaults(run=_damage)
@@ -241,7 +252,7 @@ def _parser() -> argparse.ArgumentParser:
         help="shape of the damage; 'original' erases the whole picture and keeps only the parity",
     )
     command.add_argument(
-        "--fraction", type=float, help="share to destroy (default: 0.35, or 0.15 with --blind)"
+        "--fraction", type=float, help="share to destroy (default: 0.30, or 0.12 with --blind)"
     )
     command.add_argument(
         "--blind", action="store_true", help="do not tell the decoder which pixels are destroyed"
@@ -267,3 +278,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130  # Usual status of a command stopped by Ctrl+C.

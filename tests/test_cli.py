@@ -10,8 +10,10 @@ import numpy as np
 import pytest
 from PIL import Image, ImageCms
 
+from reed_solomon import cli
 from reed_solomon.cli import main
 from reed_solomon.images import (
+    erased_pixels,
     load_color_profile,
     load_mask,
     load_pixels,
@@ -41,7 +43,7 @@ def test_full_workflow(picture, tmp_path, capsys):
     np.testing.assert_array_equal(load_pixels(restored), load_pixels(picture))
     assert "SUCCESS" in capsys.readouterr().out
 
-    # 35% of damage is too much when its position is not given.
+    # The default damage is too much when its position is not given.
     assert main([*repair, "--force"]) == 1
     output = capsys.readouterr()
     assert "FAILURE" in output.err
@@ -268,3 +270,88 @@ def test_progress_is_only_shown_in_a_terminal(picture, tmp_path, capsys, monkeyp
     assert "%\r" not in output.out
     if not terminal:
         assert output.err == ""
+
+
+@pytest.mark.filterwarnings("ignore::PIL.Image.DecompressionBombWarning")
+def test_demo_of_a_large_photo(picture, tmp_path, monkeypatch):
+    """@test The overview is reduced, so that it never exceeds the size limit of Pillow."""
+    save_pixels(tmp_path / "photo.png", np.zeros((600, 600, 3), dtype=np.uint8))
+    # The protected image fits, but four full-size panels would not.
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 600 * 600 * 3 // 2)
+    folder = tmp_path / "out"
+    arguments = ["demo", str(tmp_path / "photo.png"), "--fraction", "0.01"]
+    assert main([*arguments, "--output", str(folder)]) == 0
+    assert max(load_pixels(folder / "overview.png").shape) < 4 * 1000
+
+
+def test_interruption_is_clean(picture, tmp_path, capsys, monkeypatch):
+    """@test Ctrl+C gives a short message and the usual exit status."""
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "protect", interrupted)
+    assert main(["protect", str(picture), str(tmp_path / "p.png")]) == 130
+    assert capsys.readouterr().err.strip() == "interrupted"
+
+
+# --------------------------------------------------------------------- transparency
+
+
+@pytest.mark.parametrize(("mode", "color"), [("RGB", (1, 2, 3)), ("L", 7), ("1", 0)])
+def test_transparent_color_is_kept(tmp_path, mode, color):
+    """@test A color declared transparent in the file becomes an alpha channel."""
+    image = Image.new(mode, (6, 4), 1 if mode == "1" else "white")
+    image.putpixel((2, 1), color)
+    image.save(tmp_path / "image.png", transparency=color)
+    pixels = load_pixels(tmp_path / "image.png")
+    assert pixels.shape == (4, 6, 4 if mode == "RGB" else 2)
+    expected = np.full((4, 6), 255)
+    expected[1, 2] = 0
+    np.testing.assert_array_equal(pixels[:, :, -1], expected)
+
+
+@pytest.mark.parametrize("mode", ["RGB", "L"])
+def test_erased_pixels_are_known_damage(tmp_path, capsys, mode):
+    """@test Pixels made transparent by an eraser count as known, even next to a mask."""
+    original, protected, edited, restored, mask_path = (
+        tmp_path / f"{name}.png" for name in ("o", "p", "e", "r", "m")
+    )
+    Image.fromarray(sample_image(64)).convert(mode).save(original)
+    assert main(["protect", str(original), str(protected)]) == 0
+    with Image.open(protected) as image:
+        pixels = np.array(image.convert("RGBA"))
+    pixels[: len(pixels) * 3 // 10] = 0  # 30% would be too much at unknown positions.
+    pixels[-6:] = (9, 9, 9, 255)  # Painted, and given by the mask.
+    Image.fromarray(pixels).save(edited)
+    mask = np.zeros(pixels.shape[:2], dtype=bool)
+    mask[-6:] = True
+    save_mask(mask_path, mask)
+
+    command = ["repair", str(edited), str(restored), "--metadata", str(tmp_path / "p.json")]
+    assert main([*command, "--mask", str(mask_path)]) == 0
+    assert "transparent: treated as destroyed" in capsys.readouterr().out
+    np.testing.assert_array_equal(load_pixels(restored), load_pixels(original))
+
+    save_mask(mask_path, mask[:-1])
+    assert main([*command, "--mask", str(mask_path), "--force"]) == 2
+    assert "different sizes" in capsys.readouterr().err
+
+
+def test_erased_pixels_need_an_added_alpha_channel():
+    """@test Transparency that belongs to the original is not taken for damage."""
+    transparent = np.zeros((2, 2, 4), dtype=np.uint8)
+    assert erased_pixels(transparent, 4) is None
+    assert erased_pixels(transparent, 2) is None
+    assert erased_pixels(transparent[:, :, :3], 3) is None
+    assert erased_pixels(np.full((2, 2, 4), 255, dtype=np.uint8), 3) is None
+    assert erased_pixels(transparent, 3).all()
+
+
+def test_mask_with_transparent_background(tmp_path):
+    """@test A mask drawn on a transparent layer only selects what was drawn."""
+    pixels = np.full((4, 5, 4), (255, 255, 255, 0), dtype=np.uint8)  # Hidden white.
+    pixels[1, 2] = (0, 0, 255, 255)
+    pixels[3, 3] = (0, 0, 0, 255)  # Black means intact.
+    Image.fromarray(pixels).save(tmp_path / "mask.png")
+    assert np.argwhere(load_mask(tmp_path / "mask.png")).tolist() == [[1, 2]]
