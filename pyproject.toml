@@ -14,13 +14,21 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "pillow>=10.1"]
 
 [project.optional-dependencies]
-dev = ["hypothesis>=6", "pytest>=8", "pytest-cov>=5", "reedsolo>=1.7", "ruff>=0.6"]
+dev = ["hypothesis>=6", "mypy>=1.11", "pytest>=8", "pytest-cov>=5", "reedsolo>=1.7", "ruff>=0.6"]
 
 [project.scripts]
 reed-solomon = "reed_solomon.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# Tells type checkers that this package has annotations.
+[tool.setuptools.package-data]
+reed_solomon = ["py.typed"]
+
+[tool.mypy]
+files = ["src"]
+strict = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

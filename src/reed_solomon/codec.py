@@ -18,6 +18,11 @@ in clear, and parity last.
 3. Error positions: Chien search
 4. Error values: Forney's formula
 
+@par Speed
+A photo contains hundreds of thousands of codewords. Each step therefore works on
+a whole batch, one row per codeword, and batches are shared between threads. NumPy
+releases the Python lock inside its operations, so threads do use several cores.
+
 @par References
 - J. L. Massey, *Shift-register synthesis and BCH decoding*, 1969
 - R. T. Chien, *Cyclic decoding procedures for BCH codes*, 1964
@@ -26,16 +31,22 @@ in clear, and parity last.
   Berlekamp-Massey that handles erasures
 """
 
-from collections.abc import Iterable
+import os
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import TypeAlias
 
 import numpy as np
 
-from .galois import GF256, ORDER
+from .galois import GF256, ORDER, Bytes, Integers, Mask
 from .polynomial import poly_derivative, poly_eval, poly_mul
 
-## @brief Codewords handled at once by the vectorised loops, to bound memory usage.
-_BATCH = 4096
+## @brief Function called with the completed share of a task, between 0 and 1.
+Progress: TypeAlias = Callable[[float], None]
+
+## @brief Codewords handled at once. Bigger batches use more memory and are not faster.
+_BATCH = 1024
 
 
 class DecodeError(ValueError):
@@ -50,9 +61,9 @@ class BlockResult:
     # ignores attributes without a value and misplaces their description.
 
     ## @brief Codewords after correction. Rows that failed are left as received.
-    blocks: np.ndarray = field()
+    blocks: Bytes = field()
     ## @brief One boolean per codeword, true where decoding failed.
-    failed: np.ndarray = field()
+    failed: Mask = field()
     ## @brief Number of bytes whose value was changed.
     corrected: int = field()
 
@@ -117,7 +128,7 @@ class ReedSolomon:
             raise ValueError(f"expected {self.k} data bytes, got {len(data)}")
         return self.encode_blocks(np.frombuffer(bytes(data), dtype=np.uint8)[None, :]).tobytes()
 
-    def encode_blocks(self, data: np.ndarray) -> np.ndarray:
+    def encode_blocks(self, data: Bytes, *, progress: Progress | None = None) -> Bytes:
         r"""
         @brief Encode many messages at once.
 
@@ -127,6 +138,7 @@ class ReedSolomon:
         the shift register used in hardware encoders.
 
         @param data `uint8` array of shape `(blocks, k)`.
+        @param progress Optional function called after each batch.
         @return `uint8` array of shape `(blocks, n)`.
         @throws ValueError If the shape or the type is wrong.
         """
@@ -134,20 +146,23 @@ class ReedSolomon:
         codewords = np.zeros((len(data), self.n), dtype=np.uint8)
         codewords[:, : self.k] = data
         divisor = self._generator[-2::-1]  # Descending, without the leading 1.
-        for start in range(0, len(data), _BATCH):
-            batch = data[start : start + _BATCH]
+
+        def encode_batch(rows: slice) -> None:
+            batch = data[rows]
             remainder = np.zeros((len(batch), self.parity), dtype=np.uint8)
             for column in range(self.k):
                 quotient = batch[:, column] ^ remainder[:, 0]
                 remainder[:, :-1] = remainder[:, 1:]
                 remainder[:, -1] = 0
                 remainder ^= self.field.mul(quotient[:, None], divisor)
-            codewords[start : start + _BATCH, self.k :] = remainder
+            codewords[rows, self.k :] = remainder
+
+        _run_batches(encode_batch, len(data), progress)
         return codewords
 
     # ------------------------------------------------------------------ decoding
 
-    def syndromes(self, codewords: np.ndarray) -> np.ndarray:
+    def syndromes(self, codewords: Bytes) -> Bytes:
         r"""
         @brief Evaluate each codeword at the roots of the generator polynomial.
 
@@ -159,14 +174,8 @@ class ReedSolomon:
         @throws ValueError If the shape or the type is wrong.
         """
         self._check_blocks(codewords, self.n)
-        result = np.zeros((len(codewords), self.parity), dtype=np.uint8)
-        for start in range(0, len(codewords), _BATCH):
-            batch = codewords[start : start + _BATCH]
-            values = np.zeros((len(batch), self.parity), dtype=np.uint8)
-            for column in range(self.n):  # Horner's rule, highest degree first.
-                values = self.field.mul(values, self._roots) ^ batch[:, column, None]
-            result[start : start + _BATCH] = values
-        return result
+        # Codewords are in descending order, polynomials in ascending order.
+        return poly_eval(self.field, codewords[:, None, ::-1], self._roots)
 
     def decode(self, codeword: bytes, erasures: Iterable[int] = ()) -> bytes:
         """
@@ -193,33 +202,41 @@ class ReedSolomon:
             raise DecodeError("too many errors to repair this codeword")
         return result.blocks[0, : self.k].tobytes()
 
-    def decode_blocks(self, codewords: np.ndarray, erased: np.ndarray | None = None) -> BlockResult:
+    def decode_blocks(
+        self, codewords: Bytes, erased: Mask | None = None, *, progress: Progress | None = None
+    ) -> BlockResult:
         """
         @brief Repair many codewords at once.
         @param codewords `uint8` array of shape `(blocks, n)`. It is not modified.
         @param erased Optional boolean array of the same shape, true for bytes
                known to be unreliable.
+        @param progress Optional function called after each batch.
         @return Corrected codewords, failures and number of corrected bytes.
         @throws ValueError If a shape or a type is wrong.
         """
-        syndromes = self.syndromes(codewords)
-        if erased is None:
-            erased = np.zeros(codewords.shape, dtype=bool)
-        elif erased.shape != codewords.shape or erased.dtype != bool:
+        self._check_blocks(codewords, self.n)
+        if erased is not None and (erased.shape != codewords.shape or erased.dtype != np.bool_):
             raise ValueError("the erasure mask must be boolean and match the codewords")
-
         repaired = codewords.copy()
-        failed = np.zeros(len(codewords), dtype=bool)
-        for row in np.flatnonzero(syndromes.any(axis=1)):  # Skip intact codewords.
-            try:
-                repaired[row] ^= self._error_pattern(syndromes[row], np.flatnonzero(erased[row]))
-            except DecodeError:
-                failed[row] = True
+        failed = np.zeros(len(codewords), dtype=np.bool_)
+
+        def decode_batch(rows: slice) -> None:
+            syndromes = self.syndromes(codewords[rows])
+            damaged = np.flatnonzero(syndromes.any(axis=1))  # Skip intact codewords.
+            if erased is None:
+                positions = np.zeros((len(damaged), self.n), dtype=np.bool_)
+            else:
+                positions = erased[rows][damaged]
+            patterns, solved = self._error_patterns(syndromes[damaged], positions)
+            repaired[rows.start + damaged] ^= patterns
+            failed[rows.start + damaged] = ~solved
+
+        _run_batches(decode_batch, len(codewords), progress)
         return BlockResult(repaired, failed, int(np.count_nonzero(repaired != codewords)))
 
-    def _error_pattern(self, syndromes: np.ndarray, erasures: np.ndarray) -> np.ndarray:
+    def _error_patterns(self, syndromes: Bytes, erased: Mask) -> tuple[Bytes, Mask]:
         r"""
-        @brief Compute the bytes to XOR into a codeword in order to repair it.
+        @brief Compute the bytes to XOR into codewords in order to repair them.
 
         Each damaged byte has a *locator* @f$X_j = \alpha^{p_j}@f$, where
         @f$p_j@f$ is its degree in the codeword, and an error value @f$Y_j@f$.
@@ -248,39 +265,46 @@ class ReedSolomon:
         result is always a valid codeword, although not necessarily the original
         one beyond the correction limit.
 
-        @param syndromes Syndromes of the codeword.
-        @param erasures Indices of the erased bytes.
-        @return `n` bytes, zero where the codeword is already right.
-        @throws DecodeError If no correctable error pattern matches.
+        @param syndromes Syndromes, one row per damaged codeword.
+        @param erased Erased bytes, of shape `(rows, n)`.
+        @return Error patterns of shape `(rows, n)`, and whether each row was solved.
+                The pattern of a row that was not solved is zero.
         """
-        if len(erasures) > self.parity:
-            raise DecodeError("more erasures than parity bytes")
-        locator = self._find_locator(syndromes, erasures)
-        degree = len(locator) - 1
+        patterns = np.zeros(erased.shape, dtype=np.uint8)
+        solved = np.zeros(len(erased), dtype=np.bool_)
 
-        # Chien search: the locator vanishes at alpha^-p for each damaged degree p.
-        # A polynomial without enough roots inside the codeword is not a locator.
-        degrees = np.arange(self.n)
-        damaged = np.flatnonzero(
-            poly_eval(self.field, locator, self.field.alpha_pow(-degrees)) == 0
-        )
-        if len(damaged) != degree:
-            raise DecodeError("the error locator does not match real positions")
+        # More erasures than parity bytes: hopeless. The other rows are sorted by
+        # number of erasures, as _find_locators() requires.
+        counts = np.count_nonzero(erased, axis=1)
+        order = np.argsort(counts, kind="stable")
+        order = order[counts[order] <= self.parity]
+        if len(order) == 0:
+            return patterns, solved
+        locators, degrees, valid = self._find_locators(syndromes[order], erased[order])
+
+        # Chien search: the locator vanishes at 1/X = alpha^-p for each damaged
+        # degree p. Column j of a codeword has degree n - 1 - j.
+        inverses = self.field.alpha_pow(np.arange(self.n) - (self.n - 1))
+        is_root = poly_eval(self.field, locators[:, None, :], inverses) == 0
+        # Without enough roots inside the codeword, it is not a real locator.
+        valid &= np.count_nonzero(is_root, axis=1) == degrees
+        order, locators, is_root = order[valid], locators[valid], is_root[valid]
 
         # Forney's formula, for all damaged bytes at once (see the description).
-        evaluator = poly_mul(self.field, syndromes, locator)[: self.parity]
-        inverses = self.field.alpha_pow(-damaged)
+        # Damaged byte number i is in column columns[i] of row rows[i].
+        rows, columns = np.nonzero(is_root)
+        points = inverses[columns]
+        evaluators = poly_mul(self.field, locators, syndromes[order])[:, : self.parity]
         values = self.field.div(
-            poly_eval(self.field, evaluator, inverses),
-            poly_eval(self.field, poly_derivative(locator), inverses),
+            poly_eval(self.field, evaluators[rows], points),
+            poly_eval(self.field, poly_derivative(locators)[rows], points),
         )
-        values = self.field.mul(values, self.field.alpha_pow(damaged * (1 - self.first_root)))
+        scale = self.field.alpha_pow((self.n - 1 - columns) * (1 - self.first_root))
+        patterns[order[rows], columns] = self.field.mul(values, scale)
+        solved[order] = True
+        return patterns, solved
 
-        pattern = np.zeros(self.n, dtype=np.uint8)
-        pattern[self.n - 1 - damaged] = values
-        return pattern
-
-    def _find_locator(self, syndromes: np.ndarray, erasures: np.ndarray) -> np.ndarray:
+    def _find_locators(self, syndromes: Bytes, erased: Mask) -> tuple[Bytes, Integers, Mask]:
         r"""
         @brief Berlekamp-Massey algorithm, extended to erasures.
 
@@ -302,48 +326,66 @@ class ReedSolomon:
           least @f$r + 1 - L@f$. Each of the @f$f@f$ erasures is a root known in
           advance, which turns this bound into @f$r + 1 + f - L@f$.
 
-        @param syndromes Syndromes of the codeword.
-        @param erasures Indices of the erased bytes.
-        @return The locator in ascending order, without leading zeros.
-        @throws DecodeError If the locator exceeds the correction limit.
+        All rows advance together. A row with @f$f@f$ erasures joins at step
+        @f$f@f$, because its first @f$f@f$ syndromes bring nothing new. Rows are
+        sorted, so those that have joined are always the first ones.
+
+        @param syndromes Syndromes, one row per codeword.
+        @param erased Erased bytes, of shape `(rows, n)`. Rows must be sorted by
+               number of erasures, which must not exceed `n - k`.
+        @return The locators in ascending order, their degrees, and whether each one
+                is within the correction limit. Locators are padded with zeros up to
+                the largest valid degree.
         """
-        # Erasures are known roots: start from their locator, not from 1.
-        known = np.array([1], dtype=np.uint8)
-        for position in self.field.alpha_pow(self.n - 1 - erasures):
-            known = poly_mul(self.field, known, np.array([1, position], dtype=np.uint8))
+        counts = np.count_nonzero(erased, axis=1)
+        locators = np.zeros((len(erased), self.parity + 1), dtype=np.uint8)
+        locators[:, 0] = 1
 
-        count = len(erasures)
-        length = count  # Length of the current recurrence.
-        locator = np.zeros(self.parity + 1, dtype=np.uint8)
-        locator[: count + 1] = known
-        # Locator before the last length change, divided by its discrepancy so that
-        # its failure is worth exactly 1.
-        previous = locator.copy()
+        # Erasures are known roots: multiply by (1 - X x) for each of them. The loop
+        # treats erasure number i of all rows at once. Rows that have fewer erasures
+        # use X = 0, which multiplies by 1.
+        most = int(counts[-1])
+        columns = np.argsort(~erased, axis=1, kind="stable")[:, :most]  # Erased bytes first.
+        positions = self.field.alpha_pow(self.n - 1 - columns)
+        positions[np.arange(most) >= counts[:, None]] = 0
+        for i in range(most):
+            locators[:, 1 : i + 2] ^= self.field.mul(locators[:, : i + 1], positions[:, i, None])
 
-        for step in range(count, self.parity):
+        lengths = counts.copy()  # Length of the current recurrences.
+        # Locators before their last length change, divided by their discrepancy so
+        # that their failure is worth exactly 1.
+        previous = locators.copy()
+
+        for step in range(int(counts[0]), self.parity):
+            joined = int(np.searchsorted(counts, step, side="right"))
+            # Views limited to the rows that have joined, and to the coefficients
+            # that can be different from zero at this step.
+            current, older = locators[:joined, : step + 2], previous[:joined, : step + 2]
+            count, length = counts[:joined], lengths[:joined]
+
             # Discrepancy: difference between the prediction and the real syndrome.
-            products = self.field.mul(locator[: step + 1], syndromes[step::-1])
-            discrepancy = np.bitwise_xor.reduce(products)
+            products = self.field.mul(current[:, : step + 1], syndromes[:joined, step::-1])
+            discrepancy = np.bitwise_xor.reduce(products, axis=1)
             # Multiply by x: this moves the old failure to the current syndrome.
-            previous[1:] = previous[:-1].copy()
-            previous[0] = 0
-            if discrepancy == 0:
-                continue
-            # The old failure, scaled to the discrepancy, cancels the new one.
-            updated = locator ^ self.field.mul(discrepancy, previous)
+            older[:, 1:] = older[:, :-1].copy()
+            older[:, 0] = 0
+            # The old failure, scaled to the discrepancy, cancels the new one. A
+            # discrepancy of zero changes nothing.
+            updated = current ^ self.field.mul(discrepancy[:, None], older)
             # Grow only if the bound step + 1 + count - length exceeds the length.
-            if 2 * length <= step + count:
-                length = step + 1 + count - length
-                previous = self.field.div(locator, discrepancy)
-            locator = updated
+            grows = (discrepancy != 0) & (2 * length <= step + count)
+            older[grows] = self.field.div(current[grows], discrepancy[grows, None])
+            length[grows] = (step + 1 + count - length)[grows]
+            current[:] = updated
 
-        # length = errors + erasures, so this is 2 * errors + erasures > n - k.
-        if 2 * length - count > self.parity or locator[length] == 0:
-            raise DecodeError("too many errors")
-        return locator[: length + 1]
+        # length = errors + erasures, so the left side is 2 * errors + erasures.
+        valid = 2 * lengths - counts <= self.parity
+        valid &= locators[np.arange(len(locators)), lengths] != 0
+        largest = int(lengths[valid].max(initial=1))
+        return locators[:, : largest + 1], lengths, valid
 
     @staticmethod
-    def _check_blocks(blocks: np.ndarray, width: int) -> None:
+    def _check_blocks(blocks: Bytes, width: int) -> None:
         """
         @brief Reject arrays that are not `(blocks, width)` bytes.
         @param blocks Array to check.
@@ -352,3 +394,18 @@ class ReedSolomon:
         """
         if blocks.ndim != 2 or blocks.shape[1] != width or blocks.dtype != np.uint8:
             raise ValueError(f"expected a uint8 array of shape (blocks, {width})")
+
+
+def _run_batches(work: Callable[[slice], None], count: int, progress: Progress | None) -> None:
+    """
+    @brief Split rows into batches and process them on all processor cores.
+    @param work Function that processes one range of rows. Calls run at the same
+           time in several threads, so each must only write to its own rows.
+    @param count Total number of rows.
+    @param progress Optional function called after each batch, in the calling thread.
+    """
+    batches = [slice(start, min(start + _BATCH, count)) for start in range(0, count, _BATCH)]
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for done, _ in enumerate(pool.map(work, batches), start=1):
+            if progress is not None:
+                progress(done / len(batches))

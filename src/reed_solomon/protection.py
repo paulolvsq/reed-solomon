@@ -31,9 +31,11 @@ import json
 from dataclasses import asdict, dataclass, field
 
 import numpy as np
+import numpy.typing as npt
 
-from .codec import ReedSolomon
-from .interleaver import Interleaver
+from .codec import Progress, ReedSolomon
+from .galois import Bytes, Mask
+from .interleaver import Element, Interleaver
 
 ## @brief Version of the layout, stored in the metadata.
 FORMAT_VERSION = 1
@@ -149,7 +151,7 @@ class RepairResult:
     # See Metadata for the reason of `= field()`.
 
     ## @brief Rebuilt pixels, of shape `(height, width, channels)`.
-    pixels: np.ndarray = field()
+    pixels: Bytes = field()
     ## @brief Whether the pixels match the SHA-256 of the original.
     identical: bool = field()
     ## @brief Total number of codewords.
@@ -160,7 +162,7 @@ class RepairResult:
     corrected_bytes: int = field()
 
 
-def _hash(pixels: np.ndarray) -> str:
+def _hash(pixels: Bytes) -> str:
     """
     @brief Hash pixels.
     @param pixels Array to hash.
@@ -181,11 +183,14 @@ def _interleavers(metadata: Metadata) -> tuple[Interleaver, Interleaver]:
     return Interleaver(data_slots, metadata.seed), Interleaver(parity_slots, metadata.seed ^ 1)
 
 
-def _to_codewords(protected: np.ndarray, metadata: Metadata) -> np.ndarray:
+def _to_codewords(
+    protected: npt.NDArray[Element], metadata: Metadata, orders: tuple[Interleaver, Interleaver]
+) -> npt.NDArray[Element]:
     """
     @brief Gather the bytes of a protected image into codewords.
     @param protected Array of shape `metadata.protected_shape`, of any type.
     @param metadata Description of the protected image.
+    @param orders Result of _interleavers(), which is slow to compute.
     @return Array of shape `(blocks, n)`.
     """
     blocks, n, k = metadata.blocks, metadata.n, metadata.k
@@ -194,7 +199,7 @@ def _to_codewords(protected: np.ndarray, metadata: Metadata) -> np.ndarray:
     data = np.zeros(blocks * k, dtype=protected.dtype)
     data[: metadata.data_size] = stream[: metadata.data_size]
     parity = stream[metadata.data_size :][: blocks * (n - k)]
-    data_order, parity_order = _interleavers(metadata)
+    data_order, parity_order = orders
     return np.hstack(
         [
             data_order.shuffle(data).reshape(blocks, k),
@@ -204,13 +209,14 @@ def _to_codewords(protected: np.ndarray, metadata: Metadata) -> np.ndarray:
 
 
 def protect(
-    pixels: np.ndarray,
+    pixels: Bytes,
     *,
     n: int = 255,
     k: int = 127,
     seed: int = 0,
     color_profile: bytes | None = None,
-) -> tuple[np.ndarray, Metadata]:
+    progress: Progress | None = None,
+) -> tuple[Bytes, Metadata]:
     """
     @brief Add parity rows below an image.
     @param pixels `uint8` array of shape `(height, width, channels)`.
@@ -218,6 +224,7 @@ def protect(
     @param k Data bytes per codeword. Lower values repair more and cost more.
     @param seed Seed of the interleaving.
     @param color_profile Optional ICC profile, kept in the metadata.
+    @param progress Optional function called with the completed share, from 0 to 1.
     @return The protected pixels and the metadata needed to repair them.
     @throws ValueError If the pixels or the parameters are invalid.
     """
@@ -230,7 +237,9 @@ def protect(
     data = np.zeros(metadata.blocks * k, dtype=np.uint8)
     data[: pixels.size] = pixels.reshape(-1)
     data_order, parity_order = _interleavers(metadata)
-    codewords = ReedSolomon(n, k).encode_blocks(data_order.shuffle(data).reshape(-1, k))
+    codewords = ReedSolomon(n, k).encode_blocks(
+        data_order.shuffle(data).reshape(-1, k), progress=progress
+    )
     parity = parity_order.unshuffle(codewords[:, k:].reshape(-1))
 
     protected = np.zeros(metadata.protected_shape, dtype=np.uint8)
@@ -240,7 +249,11 @@ def protect(
 
 
 def repair(
-    protected: np.ndarray, metadata: Metadata, damaged: np.ndarray | None = None
+    protected: Bytes,
+    metadata: Metadata,
+    damaged: Mask | None = None,
+    *,
+    progress: Progress | None = None,
 ) -> RepairResult:
     """
     @brief Rebuild the original image from a damaged protected image.
@@ -249,6 +262,7 @@ def repair(
     @param damaged Optional boolean mask `(height, width)` of the protected image,
            true where a pixel is known to be destroyed. It doubles the number of
            bytes that can be repaired.
+    @param progress Optional function called with the completed share, from 0 to 1.
     @return The rebuilt pixels and a report. Always check
             RepairResult.identical: codewords that fail are left as received.
     @throws ValueError If the pixels or the mask do not match the metadata.
@@ -257,18 +271,19 @@ def repair(
         raise ValueError(
             f"expected uint8 pixels of shape {metadata.protected_shape}, got {protected.shape}"
         )
-    erased = None
     if damaged is not None:
         if damaged.shape != protected.shape[:2] or damaged.dtype != bool:
             raise ValueError("the damage mask must be boolean and cover the protected image")
+
+    orders = _interleavers(metadata)
+    erased = None
+    if damaged is not None:
         damaged_bytes = np.broadcast_to(damaged[:, :, None], protected.shape)
-        erased = _to_codewords(damaged_bytes, metadata)
+        erased = _to_codewords(damaged_bytes, metadata, orders)
+    codewords = _to_codewords(protected, metadata, orders)
+    result = ReedSolomon(metadata.n, metadata.k).decode_blocks(codewords, erased, progress=progress)
 
-    code = ReedSolomon(metadata.n, metadata.k)
-    result = code.decode_blocks(_to_codewords(protected, metadata), erased)
-
-    data_order, _ = _interleavers(metadata)
-    data = data_order.unshuffle(result.blocks[:, : metadata.k].reshape(-1))
+    data = orders[0].unshuffle(result.blocks[:, : metadata.k].reshape(-1))
     pixels = data[: metadata.data_size].reshape(metadata.height, metadata.width, metadata.channels)
     return RepairResult(
         pixels=pixels,

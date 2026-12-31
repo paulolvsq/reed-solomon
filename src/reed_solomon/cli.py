@@ -13,6 +13,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
+from .codec import Progress
 from .damage import KINDS, apply_damage, damage_mask, original_area_mask
 from .images import (
     load_color_profile,
@@ -46,6 +47,23 @@ def _check_outputs(outputs: Iterable[Path], inputs: Iterable[Path], force: bool)
             raise ValueError(f"{output} already exists, use --force to overwrite it")
 
 
+def _progress(label: str) -> Progress | None:
+    """
+    @brief Show the progress of a long task on one line of the terminal.
+    @param label Name of the task.
+    @return Function to call with the completed share, or `None` when the error
+            output is not a terminal, to keep logs clean.
+    """
+    if not sys.stderr.isatty():
+        return None
+
+    def show(share: float) -> None:
+        end = "\n" if share == 1 else ""
+        print(f"\r{label}: {share:4.0%}", end=end, file=sys.stderr, flush=True)
+
+    return show
+
+
 def _protect(args: argparse.Namespace) -> int:
     """
     @brief Run the `protect` command.
@@ -56,7 +74,11 @@ def _protect(args: argparse.Namespace) -> int:
     _check_outputs([args.output, metadata_path], [args.image], args.force)
     profile = load_color_profile(args.image)
     protected, metadata = protect(
-        load_pixels(args.image), k=args.k, seed=args.seed, color_profile=profile
+        load_pixels(args.image),
+        k=args.k,
+        seed=args.seed,
+        color_profile=profile,
+        progress=_progress("Protecting"),
     )
     save_pixels(args.output, protected, profile)
     metadata_path.write_text(metadata.to_json(), encoding="utf-8")
@@ -93,7 +115,7 @@ def _repair(args: argparse.Namespace) -> int:
     metadata = Metadata.from_json(args.metadata.read_text(encoding="utf-8"))
     mask = load_mask(args.mask) if args.mask else None
     pixels = match_channels(load_pixels(args.image), metadata.channels)
-    result = repair(pixels, metadata, mask)
+    result = repair(pixels, metadata, mask, progress=_progress("Repairing"))
     save_pixels(args.output, result.pixels, metadata.color_profile)
     print(f"{'Restored' if result.identical else 'Incomplete'} image: {args.output}")
     return _report(result)
@@ -113,7 +135,7 @@ def _demo(args: argparse.Namespace) -> int:
 
     original = load_pixels(args.image) if args.image else sample_image()
     profile = load_color_profile(args.image) if args.image else None
-    protected, metadata = protect(original, color_profile=profile)
+    protected, metadata = protect(original, color_profile=profile, progress=_progress("Protecting"))
 
     if args.kind == "original":
         mask = original_area_mask(protected.shape[:2], len(original))
@@ -123,7 +145,8 @@ def _demo(args: argparse.Namespace) -> int:
             fraction = 0.15 if args.blind else 0.35
         mask = damage_mask(protected.shape[:2], fraction, args.kind, args.seed)
     damaged = apply_damage(protected, mask)
-    result = repair(damaged, metadata, None if args.blind else mask)
+    known_mask = None if args.blind else mask
+    result = repair(damaged, metadata, known_mask, progress=_progress("Repairing"))
 
     folder.mkdir(parents=True, exist_ok=True)
     save_pixels(folder / "original.png", original, profile)
@@ -239,7 +262,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = _parser().parse_args(argv)
     try:
-        return args.run(args)
+        status: int = args.run(args)
+        return status
     except (ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

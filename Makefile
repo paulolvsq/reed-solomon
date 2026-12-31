@@ -15,9 +15,10 @@ install: ## Create .venv and install the project with its development tools
 test: ## Run all tests and measure coverage
 	$(BIN)/pytest
 
-lint: ## Check style and formatting
+lint: ## Check style, formatting and types
 	$(BIN)/ruff check .
 	$(BIN)/ruff format --check .
+	$(BIN)/mypy
 
 format: ## Fix style and formatting
 	$(BIN)/ruff check --fix .
@@ -31,4 +32,4 @@ demo: ## Damage and rebuild a sample image in demo_output
 	$(BIN)/reed-solomon demo
 
 clean: ## Delete generated files, but keep .venv
-	rm -rf docs/html demo_output .pytest_cache .ruff_cache .hypothesis .coverage
+	rm -rf docs/html demo_output .pytest_cache .ruff_cache .mypy_cache .hypothesis .coverage

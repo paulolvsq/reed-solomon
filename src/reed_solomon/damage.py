@@ -8,13 +8,15 @@ same mask can then be given to the decoder, or kept from it.
 
 import numpy as np
 
+from .galois import Bytes, Mask
+
 ## @brief Shapes accepted by damage_mask().
 KINDS = ("rectangle", "stripes", "noise")
 
 
 def damage_mask(
     shape: tuple[int, int], fraction: float, kind: str = "rectangle", seed: int = 0
-) -> np.ndarray:
+) -> Mask:
     """
     @brief Choose which pixels to destroy.
     @param shape Height and width of the protected image.
@@ -45,7 +47,7 @@ def damage_mask(
     return mask
 
 
-def original_area_mask(shape: tuple[int, int], image_height: int) -> np.ndarray:
+def original_area_mask(shape: tuple[int, int], image_height: int) -> Mask:
     """
     @brief Select the whole original picture, leaving only the parity rows.
     @param shape Height and width of the protected image.
@@ -57,7 +59,7 @@ def original_area_mask(shape: tuple[int, int], image_height: int) -> np.ndarray:
     return mask
 
 
-def apply_damage(pixels: np.ndarray, mask: np.ndarray) -> np.ndarray:
+def apply_damage(pixels: Bytes, mask: Mask) -> Bytes:
     """
     @brief Paint the destroyed pixels white.
     @param pixels Array of shape `(height, width, channels)`.

@@ -14,6 +14,7 @@ import reedsolo
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from reed_solomon import codec
 from reed_solomon.codec import DecodeError, ReedSolomon
 from reed_solomon.galois import GF256
 
@@ -250,11 +251,11 @@ def test_blocks_are_independent():
     """@test Intact, damaged and lost codewords coexist, across internal batches."""
     rng = np.random.default_rng(10)
     code = ReedSolomon(12, 8)
-    data = rng.integers(0, 256, (5000, 8), dtype=np.uint8)  # More than one batch of 4096.
+    data = rng.integers(0, 256, (5000, 8), dtype=np.uint8)  # Several batches of 1024.
     words = code.encode_blocks(data)
     damaged, erased = words.copy(), np.zeros(words.shape, dtype=bool)
     damaged[10, [0, 11]] ^= 0x55
-    damaged[4500, :4] ^= 0xAA
+    damaged[4500, :4] ^= 0xAA  # Row numbers in different batches.
     erased[4500, :4] = True
     damaged[4999, :5] ^= 0x0F
     erased[4999, :5] = True
@@ -267,6 +268,68 @@ def test_blocks_are_independent():
     np.testing.assert_array_equal(result.blocks[:4999], words[:4999])
     assert result.corrected == 6
     assert code.encode(data[4500].tobytes()) == words[4500].tobytes()
+
+
+def mixed_damage(code: ReedSolomon, rows: int, seed: int):
+    """@brief Codewords with every number of erasures, and errors around the limit."""
+    rng = np.random.default_rng(seed)
+    words = code.encode_blocks(rng.integers(0, 256, (rows, code.k), dtype=np.uint8))
+    erased = np.zeros(words.shape, dtype=bool)
+    for row in range(rows):
+        erasures = int(rng.integers(0, code.parity + 2))
+        errors = max(0, (code.parity - erasures) // 2 + int(rng.integers(-1, 2)))
+        positions = rng.choice(code.n, erasures + errors, replace=False)
+        words[row, positions] ^= rng.integers(0, 256, len(positions), dtype=np.uint8)
+        erased[row, positions[:erasures]] = True
+    return words, erased
+
+
+@pytest.mark.parametrize(("n", "k", "first_root"), [(255, 223, 0), (60, 39, 112), (30, 27, 1)])
+def test_batch_equals_one_by_one(n, k, first_root):
+    """@test Codewords decoded together give the same result as each one alone."""
+    code = ReedSolomon(n, k, first_root=first_root)
+    words, erased = mixed_damage(code, rows=300, seed=12)
+    together = code.decode_blocks(words, erased)
+    assert 0 < together.failed.sum() < len(words)  # Both outcomes are exercised.
+    for row in range(len(words)):
+        alone = code.decode_blocks(words[row : row + 1], erased[row : row + 1])
+        assert alone.failed[0] == together.failed[row]
+        np.testing.assert_array_equal(alone.blocks[0], together.blocks[row])
+
+
+@pytest.mark.parametrize("size", [1, 7, 100, 101])
+def test_batch_size_changes_nothing(monkeypatch, size):
+    """@test Results do not depend on how rows are split between threads."""
+    code = ReedSolomon(40, 30)
+    words, erased = mixed_damage(code, rows=100, seed=13)
+    data = words[:, :30]
+    decoded, encoded = code.decode_blocks(words, erased), code.encode_blocks(data)
+    monkeypatch.setattr(codec, "_BATCH", size)
+    again = code.decode_blocks(words, erased)
+    np.testing.assert_array_equal(again.blocks, decoded.blocks)
+    np.testing.assert_array_equal(again.failed, decoded.failed)
+    assert again.corrected == decoded.corrected
+    np.testing.assert_array_equal(code.encode_blocks(data), encoded)
+
+
+def test_progress_is_reported(monkeypatch):
+    """@test Progress grows after each batch and ends at exactly 1."""
+    monkeypatch.setattr(codec, "_BATCH", 25)
+    code, shares = ReedSolomon(20, 10), []
+    words = code.encode_blocks(np.zeros((90, 10), dtype=np.uint8), progress=shares.append)
+    assert shares == [0.25, 0.5, 0.75, 1]
+    shares.clear()
+    code.decode_blocks(words, progress=shares.append)
+    assert shares == [0.25, 0.5, 0.75, 1]
+
+
+def test_no_codeword_at_all():
+    """@test Empty input gives empty output."""
+    code = ReedSolomon(20, 10)
+    words = code.encode_blocks(np.zeros((0, 10), dtype=np.uint8))
+    result = code.decode_blocks(words)
+    assert result.blocks.shape == (0, 20)
+    assert (len(result.failed), result.corrected) == (0, 0)
 
 
 @pytest.mark.parametrize(("n", "k"), [(255, 0), (10, 10), (10, 11), (256, 200)])

@@ -48,6 +48,22 @@ def test_product_agrees_with_evaluation(p, q):
     )
 
 
+def test_rows_are_independent():
+    """@test Processing several polynomials together equals processing each one alone."""
+    rng = np.random.default_rng(0)
+    p, q = rng.integers(0, 256, (2, 10, 6), dtype=np.uint8)
+    points = rng.integers(0, 256, 10, dtype=np.uint8)
+    products = poly_mul(FIELD, p, q)
+    one_point_each = poly_eval(FIELD, p, points)
+    all_points = poly_eval(FIELD, p[:, None, :], ALL_POINTS)
+    derivatives = poly_derivative(p)
+    for i in range(10):
+        np.testing.assert_array_equal(products[i], poly_mul(FIELD, p[i], q[i]))
+        assert one_point_each[i] == poly_eval(FIELD, p[i], points[i : i + 1])[0]
+        np.testing.assert_array_equal(all_points[i], poly_eval(FIELD, p[i], ALL_POINTS))
+        np.testing.assert_array_equal(derivatives[i], poly_derivative(p[i]))
+
+
 @given(polynomials, polynomials)
 def test_derivative_follows_product_rule(p, q):
     """@test (pq)' = p'q + pq'."""

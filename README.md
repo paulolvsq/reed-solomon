@@ -19,7 +19,7 @@ pip install -e .
 reed-solomon demo
 ```
 
-The demo draws a planet, protects it, destroys 35% of the result and rebuilds the original. Open `demo_output/overview.png` to see each step. It takes a few seconds and ends with:
+The demo draws a planet, protects it, destroys 35% of the result and rebuilds the original. Open `demo_output/overview.png` to see each step. It takes about a second and ends with:
 
 ```text
 SUCCESS: the restored image is identical to the original (SHA-256 match)
@@ -35,7 +35,12 @@ reed-solomon demo --kind stripes       # or: noise, rectangle
 reed-solomon demo --fraction 0.6       # too much damage: the failure is reported
 ```
 
-Decoding time grows with the number of damaged pixels. Start with small images: a 256 × 256 picture takes seconds, a photo of several megapixels takes many minutes.
+Large photos work too. The time grows with the number of pixels, and all processor cores are used. As an example, on a 12-core Mac:
+
+| Image | Protect | Repair (35% known damage) | Memory |
+|---|---|---|---|
+| 1.5 megapixels | 0.6 s | 2.3 s | 0.6 GB |
+| 12 megapixels | 5 s | 19 s | 1.9 GB |
 
 ## Step by step
 
@@ -111,6 +116,8 @@ This is the principle described above: a polynomial is a multiple of g(x) exactl
 3. **Chien search.** Test every position to find those roots.
 4. **Forney's formula.** Compute the value to XOR into each damaged byte.
 
+The program applies each step to about a thousand codewords at once with NumPy, and shares these batches between processor cores.
+
 ### A worked example
 
 Take the data `1 2 3` and two parity bytes. All operations are in GF(2⁸).
@@ -146,6 +153,7 @@ Erasing the original picture entirely is a special case. Each codeword loses exa
 - **Too much damage can go unnoticed by the code itself**, which may find another valid codeword. The SHA-256 of the original pixels catches this.
 - **Pixels are restored, not the file.** The ICC color profile is kept too, but the PNG file may differ in compression and other metadata.
 - **One still image, 8 bits per channel.** Animated images, multi-page files, 16-bit and CMYK images are refused.
+- **Everything is held in memory.** Plan for about 2 GB for a 12-megapixel photo.
 - **The size is limited.** Pillow refuses images above about 179 million pixels. This applies to the protected image, which is about twice as large as the original.
 
 ### QR codes and space links
@@ -169,11 +177,11 @@ With `make` (macOS, Linux):
 |---|---|
 | `make install` | Create `.venv` with the development tools |
 | `make test` | Run all tests and measure coverage |
-| `make lint` | Check style and formatting |
+| `make lint` | Check style, formatting and types |
 | `make docs` | Generate the documentation |
 | `make demo` | Run the demo |
 
-On Windows, activate the environment, run `pip install -e ".[dev]"`, then call `pytest`, `ruff check .` and `doxygen` directly.
+On Windows, activate the environment, run `pip install -e ".[dev]"`, then call `pytest`, `ruff check .`, `mypy` and `doxygen` directly.
 
 ### Documentation
 

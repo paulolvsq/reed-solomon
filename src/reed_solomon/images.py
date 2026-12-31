@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from .galois import Bytes, Mask
+
 ## @brief Pillow mode for each number of channels.
 _MODES = {1: "L", 2: "LA", 3: "RGB", 4: "RGBA"}
 
@@ -30,7 +32,7 @@ def _open(path: Path) -> Iterator[Image.Image]:
         raise ValueError(f"{path}: the image has too many pixels") from error
 
 
-def load_pixels(path: Path) -> np.ndarray:
+def load_pixels(path: Path) -> Bytes:
     """
     @brief Read an image as raw pixels.
 
@@ -69,7 +71,7 @@ def load_color_profile(path: Path) -> bytes | None:
         return file.info.get("icc_profile")
 
 
-def match_channels(pixels: np.ndarray, channels: int) -> np.ndarray:
+def match_channels(pixels: Bytes, channels: int) -> Bytes:
     """
     @brief Undo the change of pixel format made by some image editors.
 
@@ -96,7 +98,7 @@ def match_channels(pixels: np.ndarray, channels: int) -> np.ndarray:
     return pixels[:, :, :channels]
 
 
-def save_pixels(path: Path, pixels: np.ndarray, color_profile: bytes | None = None) -> None:
+def save_pixels(path: Path, pixels: Bytes, color_profile: bytes | None = None) -> None:
     """
     @brief Write pixels to a PNG file.
     @param path Destination, which must end in `.png`: a lossy format such as
@@ -116,7 +118,7 @@ def save_pixels(path: Path, pixels: np.ndarray, color_profile: bytes | None = No
     _to_image(pixels).save(path, icc_profile=color_profile)
 
 
-def load_mask(path: Path) -> np.ndarray:
+def load_mask(path: Path) -> Mask:
     """
     @brief Read a damage mask.
     @param path Image where destroyed pixels are not black.
@@ -126,7 +128,7 @@ def load_mask(path: Path) -> np.ndarray:
         return np.array(file.convert("L")) > 0
 
 
-def save_mask(path: Path, mask: np.ndarray) -> None:
+def save_mask(path: Path, mask: Mask) -> None:
     """
     @brief Write a damage mask as a black and white PNG file.
     @param path Destination, which must end in `.png`.
@@ -135,7 +137,7 @@ def save_mask(path: Path, mask: np.ndarray) -> None:
     save_pixels(path, mask[:, :, None].astype(np.uint8) * 255)
 
 
-def sample_image(size: int = 256) -> np.ndarray:
+def sample_image(size: int = 256) -> Bytes:
     """
     @brief Draw a ringed planet, so that the demo needs no external file.
     @param size Height and width in pixels.
@@ -163,7 +165,7 @@ def sample_image(size: int = 256) -> np.ndarray:
     return np.clip(pixels, 0, 255).astype(np.uint8)
 
 
-def side_by_side(panels: list[tuple[str, np.ndarray]]) -> np.ndarray:
+def side_by_side(panels: list[tuple[str, Bytes]]) -> Bytes:
     """
     @brief Assemble captioned images into one picture.
     @param panels Caption and pixels of each image, from left to right.
@@ -188,7 +190,7 @@ def side_by_side(panels: list[tuple[str, np.ndarray]]) -> np.ndarray:
     return np.array(canvas)
 
 
-def _to_image(pixels: np.ndarray) -> Image.Image:
+def _to_image(pixels: Bytes) -> Image.Image:
     """
     @brief Convert pixels to a Pillow image.
     @param pixels `uint8` array of shape `(height, width, channels)`.

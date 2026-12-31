@@ -255,3 +255,16 @@ def test_wrong_metadata_is_explained(tmp_path, capsys):
     error = capsys.readouterr().err
     assert "another image" in error
     assert "0 codewords" not in error
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_progress_is_only_shown_in_a_terminal(picture, tmp_path, capsys, monkeypatch, terminal):
+    """@test Progress goes to the terminal, and stays out of redirected output."""
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: terminal)
+    assert main(["demo", str(picture), "--output", str(tmp_path / "out")]) == 0
+    output = capsys.readouterr()
+    assert ("Protecting: 100%\n" in output.err) == terminal
+    assert ("Repairing: 100%\n" in output.err) == terminal
+    assert "%\r" not in output.out
+    if not terminal:
+        assert output.err == ""

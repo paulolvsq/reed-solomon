@@ -15,7 +15,17 @@ element @f$\alpha@f$ whose powers enumerate all of them, which gives logarithms:
 @f$a \cdot b = \alpha^{\log a + \log b}@f$.
 """
 
+from typing import TypeAlias
+
 import numpy as np
+import numpy.typing as npt
+
+## @brief Array of bytes, of any shape.
+Bytes: TypeAlias = npt.NDArray[np.uint8]
+## @brief Array of booleans, of any shape.
+Mask: TypeAlias = npt.NDArray[np.bool_]
+## @brief Array of indices or exponents, of any shape.
+Integers: TypeAlias = npt.NDArray[np.int64]
 
 ## @brief Number of non-zero field elements, and period of the powers of alpha.
 ORDER = 255
@@ -43,7 +53,8 @@ class GF256:
     @brief The field GF(2^8), with table-based operations.
 
     Every operation accepts integers or NumPy `uint8` arrays, and broadcasts like
-    a normal NumPy operation. Addition has no method: use the `^` operator.
+    a normal NumPy operation. The result is an array, or a `uint8` scalar when all
+    the operands are scalars. Addition has no method: use the `^` operator.
 
     | Standard | Reduction polynomial | Generator |
     |---|---|---|
@@ -87,16 +98,17 @@ class GF256:
         self._product = np.zeros((256, 256), dtype=np.uint8)
         self._product[1:, 1:] = self._exp[(logs[:, None] + logs[None, :]) % ORDER]
 
-    def mul(self, a, b):
+    def mul(self, a: Bytes | int, b: Bytes | int) -> Bytes:
         """
         @brief Multiply element by element.
         @param a First factor.
         @param b Second factor.
         @return The products, as `uint8`.
         """
-        return self._product[a, b]
+        products: Bytes = self._product[a, b]
+        return products
 
-    def inv(self, a):
+    def inv(self, a: Bytes | int) -> Bytes:
         """
         @brief Multiplicative inverse.
         @param a Non-zero element or array of non-zero elements.
@@ -105,9 +117,9 @@ class GF256:
         """
         if np.any(np.asarray(a) == 0):
             raise ZeroDivisionError("zero has no inverse in GF(2^8)")
-        return self._exp[-self._log[a] % ORDER]
+        return self.alpha_pow(-np.asarray(self._log[a]))
 
-    def div(self, a, b):
+    def div(self, a: Bytes | int, b: Bytes | int) -> Bytes:
         """
         @brief Divide element by element.
         @param a Dividend.
@@ -117,10 +129,11 @@ class GF256:
         """
         return self.mul(a, self.inv(b))
 
-    def alpha_pow(self, exponent):
+    def alpha_pow(self, exponent: Integers | int) -> Bytes:
         r"""
         @brief Power of the generator, @f$\alpha^e@f$.
         @param exponent Any integer or integer array, possibly negative.
         @return The powers, as `uint8`.
         """
-        return self._exp[np.asarray(exponent) % ORDER]
+        powers: Bytes = self._exp[np.asarray(exponent) % ORDER]
+        return powers
