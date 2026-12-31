@@ -1,9 +1,0 @@
-numpy>=1.24
-pillow>=10.1
-
-[dev]
-hypothesis>=6
-pytest>=8
-pytest-cov>=5
-reedsolo>=1.7
-ruff>=0.6
