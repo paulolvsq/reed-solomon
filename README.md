@@ -1,0 +1,174 @@
+# Reed-Solomon image repair
+
+Destroy part of an image, then rebuild it **exactly**, down to the last bit.
+
+![A planet, the same image with parity rows below, a large white hole in it, and the restored planet](docs/images/overview.png)
+
+This project implements Reed-Solomon error correction from scratch in Python: finite field arithmetic, encoder and decoder. The same family of codes lets a phone read a dirty QR code and helped the Voyager probes send pictures from the outer planets.
+
+## Quick start
+
+You need Python 3.10 or later.
+
+```sh
+git clone https://github.com/paulolvsq/reed-solomon.git
+cd reed-solomon
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -e .
+reed-solomon demo
+```
+
+The demo draws a planet, protects it, destroys 35% of the result and rebuilds the original. Open `demo_output/overview.png` to see each step. It takes a few seconds and ends with:
+
+```text
+SUCCESS: the restored image is identical to the original (SHA-256 match)
+```
+
+Other things to try:
+
+```sh
+reed-solomon demo photo.png            # your own image
+reed-solomon demo --blind              # the decoder is not told where the damage is
+reed-solomon demo --kind original      # erase the WHOLE picture, keep only the parity
+reed-solomon demo --kind stripes       # or: noise, rectangle
+reed-solomon demo --fraction 0.6       # too much damage: the failure is reported
+```
+
+Decoding time grows with the number of damaged pixels. Start with small images: a 256 × 256 picture takes seconds, a photo of several megapixels takes many minutes.
+
+## Step by step
+
+```sh
+# 1. Add parity rows below the image. Also writes protected.json.
+reed-solomon protect photo.png protected.png
+
+# 2. Destroy part of it. Also writes damaged.mask.png.
+reed-solomon damage protected.png damaged.png --fraction 0.35
+
+# 3. Rebuild the original.
+reed-solomon repair damaged.png restored.png --metadata protected.json --mask damaged.mask.png
+```
+
+You can replace step 2 with any image editor: paint over up to about 15% of `protected.png`, keep its size, save it as PNG, and run `repair` without `--mask`.
+
+`repair` exits with status 0 only if the result is identical to the original. Run `reed-solomon <command> --help` for all options.
+
+### From Python
+
+```python
+from reed_solomon import ReedSolomon
+
+code = ReedSolomon(n=20, k=16)  # 4 parity bytes: repairs 2 unknown errors
+word = bytearray(code.encode(b"Hello, Voyager!!"))
+word[0] ^= 0xFF
+word[9] ^= 0x42
+assert code.decode(word) == b"Hello, Voyager!!"
+```
+
+## How it works
+
+### The idea
+
+Two points define a line. If you send five points of the same line and one arrives wrong, the other four still agree, so the wrong one stands out and can be corrected.
+
+Reed-Solomon does this with polynomials of higher degree. The `k` data bytes define a polynomial, and `n - k` redundant *parity* bytes are added. The result, a *codeword* of `n` bytes, can be repaired as long as:
+
+> 2 × errors + erasures ≤ n − k
+
+- An **error** is a wrong byte at an unknown position. It costs two parity bytes: one to find it, one to fix it.
+- An **erasure** is a byte known to be lost. It costs only one.
+
+No code with the same amount of parity can guarantee more.
+
+### Arithmetic on bytes: GF(2⁸)
+
+These computations need division, and results that always fit in one byte. Ordinary integers offer neither, but the finite field GF(2⁸) does. Its 256 elements are the 256 byte values:
+
+- **Addition** is XOR. Subtraction is the same operation.
+- **Multiplication** treats bytes as polynomials with binary coefficients, and reduces the product modulo x⁸ + x⁴ + x³ + x² + 1 (`0x11D`).
+
+Every non-zero element is a power of α = 2, so products can be computed by adding logarithms.
+
+### Encoding
+
+The *generator polynomial* g(x) = (x − 1)(x − α)(x − α²)… has n − k roots. The encoder divides the data, shifted by n − k places, by g(x) and appends the remainder. Every codeword is then a multiple of g(x), and the data stays readable at the front.
+
+### Decoding
+
+1. **Syndromes.** Evaluate the received polynomial at the roots of g(x). All zeros means a valid codeword. Otherwise the values depend only on the errors, not on the data.
+2. **Berlekamp-Massey.** Find the shortest recurrence that generates the syndromes. It gives the *error locator*, a polynomial whose roots encode the damaged positions. Known erasures are used as a starting point.
+3. **Chien search.** Test every position to find those roots.
+4. **Forney's formula.** Compute the value to XOR into each damaged byte.
+
+### From codewords to images
+
+A hole in an image destroys many neighbouring bytes. If they belonged to the same codeword, it would be lost. **Interleaving** solves this: each codeword takes its bytes from pseudo-random places all over the image, so every codeword receives a similar share of the damage.
+
+The default code is RS(255, 127), with 128 parity bytes per codeword. The protected image is about twice as large as the original.
+
+| | Limit per codeword | Reliable for a whole image |
+|---|---|---|
+| Damage at known positions | 128 of 255 bytes (50%) | about 35% |
+| Damage at unknown positions | 64 of 255 bytes (25%) | about 15% |
+
+The second column is lower because the damage is not spread perfectly evenly, and one unlucky codeword is enough to spoil the image. For the demo image, the estimated risk of failure is about 0.04% at 35% known damage and 1.4% at 15% unknown damage. It then rises quickly: about 46% at 40% known damage.
+
+Erasing the original picture entirely is a special case. Each codeword loses exactly its 127 data bytes, so 128 parity bytes always suffice.
+
+### Limits
+
+- **Redundancy is not magic.** The parity contains as much information as the image. Without it, nothing can be rebuilt.
+- **The `.json` file must stay intact.** It holds the image size, the seed and the hash.
+- **Pixels must not move.** Resizing, cropping or saving as JPEG changes nearly every byte.
+- **Too much damage can go unnoticed by the code itself**, which may find another valid codeword. The SHA-256 of the original pixels catches this.
+- **Pixels are restored, not the file.** The PNG file may differ in compression and metadata.
+
+### QR codes and space links
+
+- **QR codes** use this same field and generator, with shorter codewords. Their four levels L, M, Q and H recover about 7%, 15%, 25% and 30% of the codewords (in QR vocabulary, a "codeword" is one byte). The tests reproduce the parity of published QR codes.
+- **Voyager** combined RS(255, 223) with a convolutional code. The CCSDS standard for space links uses the same size with another field and other roots:
+
+```python
+from reed_solomon import GF256, ReedSolomon
+
+ccsds = ReedSolomon(255, 223, field=GF256(0x187, 0xAD), first_root=112)
+```
+
+This matches the CCSDS code in the conventional basis. Real links also use a "dual basis" representation of bytes, which is not implemented here.
+
+## Development
+
+With `make` (macOS, Linux):
+
+| Command | Effect |
+|---|---|
+| `make install` | Create `.venv` with the development tools |
+| `make test` | Run all tests and measure coverage |
+| `make lint` | Check style and formatting |
+| `make docs` | Generate the documentation |
+| `make demo` | Run the demo |
+
+On Windows, activate the environment, run `pip install -e ".[dev]"`, then call `pytest`, `ruff check .` and `doxygen` directly.
+
+### Documentation
+
+The code is documented with [Doxygen](https://www.doxygen.nl). Install it with `brew install doxygen`, `sudo apt install doxygen` or `winget install DimitriVanHeesch.Doxygen`, then run `make docs` and open `docs/html/index.html`. Avoid Doxygen 1.18.0, which sometimes crashes with a `Bus error`: upgrade it, or run the command again. The *Test List* page describes what each test proves.
+
+### Tests
+
+The tests run on every push through GitHub Actions. They include:
+
+- every product and every triple of field elements, checked exhaustively;
+- comparison with published QR codes and with the independent library [`reedsolo`](https://pypi.org/project/reedsolo/);
+- randomly generated codes, messages and damage, up to the exact correction limit;
+- behaviour beyond the limit, where a failure must never look like a success;
+- complete image scenarios, compared byte for byte.
+
+### Source code
+
+Read `src/reed_solomon/` in this order: `galois.py`, `polynomial.py`, `codec.py`, `interleaver.py`, `protection.py`.
+
+## License
+
+[MIT](LICENSE)

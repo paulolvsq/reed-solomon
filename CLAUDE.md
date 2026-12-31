@@ -1,0 +1,30 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commands
+
+- `make install`: create `.venv` with the development tools
+- `make test`: all tests, fails below 95% coverage
+- `.venv/bin/pytest --no-cov tests/test_codec.py::test_every_single_error`: one test (`--no-cov` avoids the coverage threshold)
+- `make lint` / `make format`: ruff
+- `make docs`: Doxygen, output in `docs/html`. It must print no warning. The README is included through `docs/mainpage.dox`, because Doxygen 1.18 crashes at random, mostly on direct Markdown input. Run it again if that happens; 1.19 is fixed.
+- `make demo`: end-to-end run, output in `demo_output`
+
+The README image `docs/images/overview.png` is a copy of `demo_output/overview.png`.
+
+## Architecture
+
+`galois` → `polynomial` → `codec` is a generic RS(n, k) codec. `interleaver` and `protection` apply it to pixels. `damage`, `images` and `cli` only serve the demonstration.
+
+Conventions that span several files:
+
+- Polynomials are `uint8` arrays in ascending order. Codewords are in transmission order: byte `j` is the coefficient of x^(n-1-j).
+- Encoding and syndromes are vectorised over all codewords. Locator, Chien and Forney run per damaged codeword and dominate the run time.
+- `protection` stores the image unchanged, with parity as extra pixel rows below it. Zeros that complete the last codeword are not stored.
+- The layout is a file format. `Interleaver` uses SplitMix64 instead of NumPy's generators to stay stable, and `test_format_is_frozen` pins the result. An intentional change requires a new `FORMAT_VERSION`.
+- Beyond its limit the decoder can return a wrong but valid codeword. `RepairResult.identical` (SHA-256) is the only proof of success.
+
+## Documentation style
+
+Comments are in English. Docstrings use Doxygen commands (`@brief`, `@param`, `@return`, `@throws`), and attributes use `##` comments. Dataclass fields need `= field()`, otherwise Doxygen attaches their comment to the wrong member. Use raw docstrings (`r"""`) when they contain LaTeX. Each test states what it proves with `@test`, which feeds the generated Test List.

@@ -1,0 +1,34 @@
+# Doxygen configuration. Only the settings that differ from the defaults are listed.
+# Usage: `make docs`, or `doxygen` from this folder. Output: docs/html/index.html
+
+PROJECT_NAME           = "Reed-Solomon image repair"
+PROJECT_BRIEF          = "Error correction over GF(256), from theory to pixels"
+OUTPUT_DIRECTORY       = docs
+HTML_OUTPUT            = html
+GENERATE_LATEX         = NO
+
+# docs/mainpage.dox includes the README. Doxygen 1.18 sometimes crashes at random,
+# and far more often when a Markdown file is listed here. Version 1.19 is fixed.
+INPUT                  = docs/mainpage.dox src tests
+FILE_PATTERNS          = *.py *.dox
+EXAMPLE_PATH           = README.md
+RECURSIVE              = YES
+IMAGE_PATH             = docs/images
+
+# Python: interpret Doxygen commands inside regular docstrings.
+OPTIMIZE_OUTPUT_JAVA   = YES
+PYTHON_DOCSTRING       = NO
+
+# Private methods hold the decoding algorithms, so they are documented too.
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+SOURCE_BROWSER         = YES
+GENERATE_TREEVIEW      = YES
+
+# Formulas are rendered in the browser. This needs an internet connection.
+USE_MATHJAX            = YES
+MATHJAX_VERSION        = MathJax_3
+
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES

@@ -1,0 +1,2 @@
+[console_scripts]
+reed-solomon = reed_solomon.cli:main

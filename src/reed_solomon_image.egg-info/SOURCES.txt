@@ -1,0 +1,13 @@
+LICENSE
+README.md
+pyproject.toml
+src/reed_solomon/__init__.py
+src/reed_solomon/codec.py
+src/reed_solomon/galois.py
+src/reed_solomon/polynomial.py
+src/reed_solomon_image.egg-info/PKG-INFO
+src/reed_solomon_image.egg-info/SOURCES.txt
+src/reed_solomon_image.egg-info/dependency_links.txt
+src/reed_solomon_image.egg-info/entry_points.txt
+src/reed_solomon_image.egg-info/requires.txt
+src/reed_solomon_image.egg-info/top_level.txt
