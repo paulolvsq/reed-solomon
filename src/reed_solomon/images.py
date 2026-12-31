@@ -3,6 +3,8 @@
 @brief Reading, writing and drawing images with Pillow.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +12,22 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 ## @brief Pillow mode for each number of channels.
 _MODES = {1: "L", 2: "LA", 3: "RGB", 4: "RGBA"}
+
+
+@contextmanager
+def _open(path: Path) -> Iterator[Image.Image]:
+    """
+    @brief Open an image, with a readable error if Pillow finds it too large.
+    @param path Image to open.
+    @return Context manager that gives the Pillow image.
+    @throws ValueError If the image exceeds the size limit of Pillow.
+    @throws OSError If the file cannot be read.
+    """
+    try:
+        with Image.open(path) as file:
+            yield file
+    except Image.DecompressionBombError as error:
+        raise ValueError(f"{path}: the image has too many pixels") from error
 
 
 def load_pixels(path: Path) -> np.ndarray:
@@ -21,10 +39,15 @@ def load_pixels(path: Path) -> np.ndarray:
 
     @param path Any image format that Pillow can read.
     @return `uint8` array of shape `(height, width, channels)`.
-    @throws ValueError If the pixels do not fit in 8 bits per channel.
+    @throws ValueError If the image is animated, too large, or does not fit in
+            8 bits per channel.
     @throws OSError If the file cannot be read.
     """
-    with Image.open(path) as file:
+    with _open(path) as file:
+        # Phones write MPO files: a normal photo followed by auxiliary images,
+        # such as a depth map. Only the photo matters, so they are accepted.
+        if getattr(file, "is_animated", False) and file.format != "MPO":
+            raise ValueError(f"{path}: animated or multi-page images are not supported")
         image = ImageOps.exif_transpose(file)
     if image.mode == "P":
         image = image.convert("RGBA" if "transparency" in image.info else "RGB")
@@ -36,17 +59,61 @@ def load_pixels(path: Path) -> np.ndarray:
     return pixels.reshape(image.height, image.width, -1)
 
 
-def save_pixels(path: Path, pixels: np.ndarray) -> None:
+def load_color_profile(path: Path) -> bytes | None:
+    """
+    @brief Read the ICC profile, which tells how to display the pixel values.
+    @param path Any image format that Pillow can read.
+    @return The profile, or `None` if the image has none.
+    """
+    with _open(path) as file:
+        return file.info.get("icc_profile")
+
+
+def match_channels(pixels: np.ndarray, channels: int) -> np.ndarray:
+    """
+    @brief Undo the change of pixel format made by some image editors.
+
+    Editors often add an alpha channel, or save grayscale images as RGB. Both
+    changes only add channels, so the original ones can be extracted.
+
+    @param pixels `uint8` array of shape `(height, width, any)`.
+    @param channels Number of channels of the protected image.
+    @return Pixels with the expected number of channels.
+    @throws ValueError If channels were removed: their content is lost.
+    """
+    found = pixels.shape[2]
+    if found == channels:
+        return pixels
+    if found < channels:
+        raise ValueError(
+            f"the image has {found} channels instead of {channels}: "
+            "it was saved in a format that loses color or transparency"
+        )
+    if channels == 2:  # Gray + alpha, saved as RGBA.
+        return pixels[:, :, [0, 3]]
+    # Extra channels come last. In a gray image saved as RGB, all three are
+    # equal, except where a color was painted: those pixels are damaged anyway.
+    return pixels[:, :, :channels]
+
+
+def save_pixels(path: Path, pixels: np.ndarray, color_profile: bytes | None = None) -> None:
     """
     @brief Write pixels to a PNG file.
     @param path Destination, which must end in `.png`: a lossy format such as
            JPEG would alter every byte.
     @param pixels `uint8` array of shape `(height, width, channels)`.
-    @throws ValueError If the extension is not `.png`.
+    @param color_profile Optional ICC profile to embed.
+    @throws ValueError If the extension is not `.png`, or if the image is too
+            large to be opened again.
     """
     if path.suffix.lower() != ".png":
         raise ValueError(f"{path}: the output must be a .png file, which is lossless")
-    _to_image(pixels).save(path)
+    # Pillow refuses to open images above twice this limit. A protected image is
+    # larger than its original, so it could otherwise be written but never read.
+    limit = Image.MAX_IMAGE_PIXELS
+    if limit is not None and pixels.shape[0] * pixels.shape[1] > 2 * limit:
+        raise ValueError(f"{path}: the image would have too many pixels to be opened again")
+    _to_image(pixels).save(path, icc_profile=color_profile)
 
 
 def load_mask(path: Path) -> np.ndarray:
@@ -55,7 +122,7 @@ def load_mask(path: Path) -> np.ndarray:
     @param path Image where destroyed pixels are not black.
     @return Boolean array of shape `(height, width)`.
     """
-    with Image.open(path) as file:
+    with _open(path) as file:
         return np.array(file.convert("L")) > 0
 
 

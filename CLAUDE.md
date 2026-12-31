@@ -24,6 +24,8 @@ Conventions that span several files:
 - `protection` stores the image unchanged, with parity as extra pixel rows below it. Zeros that complete the last codeword are not stored.
 - The layout is a file format. `Interleaver` uses SplitMix64 instead of NumPy's generators to stay stable, and `test_format_is_frozen` pins the result. An intentional change requires a new `FORMAT_VERSION`.
 - Beyond its limit the decoder can return a wrong but valid codeword. `RepairResult.identical` (SHA-256) is the only proof of success.
+- Optional `Metadata` fields such as `icc_profile` need a default value, so that older `.json` files stay readable.
+- Commands call `_check_outputs` before any work: outputs never replace an input, and other files only with `--force`.
 
 ## Documentation style
 

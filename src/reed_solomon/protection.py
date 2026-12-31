@@ -25,6 +25,7 @@ The metadata (size, code, seed, hash) is stored separately and is assumed to be
 intact.
 """
 
+import base64
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
@@ -34,9 +35,6 @@ import numpy as np
 from .codec import ReedSolomon
 from .interleaver import Interleaver
 
-# Doxygen ignores attributes that have no value. `field()` makes it see them, and
-# they remain mandatory.
-
 ## @brief Version of the layout, stored in the metadata.
 FORMAT_VERSION = 1
 
@@ -44,6 +42,9 @@ FORMAT_VERSION = 1
 @dataclass(frozen=True)
 class Metadata:
     """@brief Everything needed to repair a protected image, besides its pixels."""
+
+    # `= field()` keeps a field mandatory. It is only there for Doxygen, which
+    # ignores attributes without a value and misplaces their description.
 
     ## @brief Height of the original image, in pixels.
     height: int = field()
@@ -61,6 +62,8 @@ class Metadata:
     sha256: str = field()
     ## @brief Layout version.
     version: int = FORMAT_VERSION
+    ## @brief ICC color profile in base64, or `None`. It affects display, not pixels.
+    icc_profile: str | None = None
 
     def __post_init__(self) -> None:
         """
@@ -78,6 +81,19 @@ class Metadata:
             raise ValueError("invalid metadata: 0 < k < n <= 255 is required")
         if not 0 <= self.seed < 2**64:
             raise ValueError("invalid metadata: the seed must fit in 64 bits")
+        if not isinstance(self.icc_profile, str | None):
+            raise ValueError("invalid metadata: wrong color profile")
+        _ = self.color_profile  # Raises ValueError if the base64 text is broken.
+
+    @property
+    def color_profile(self) -> bytes | None:
+        """
+        @brief ICC profile of the original image.
+        @return The decoded profile, or `None` if the image has none.
+        """
+        if self.icc_profile is None:
+            return None
+        return base64.b64decode(self.icc_profile, validate=True)
 
     @property
     def data_size(self) -> int:
@@ -129,6 +145,8 @@ class Metadata:
 @dataclass(frozen=True)
 class RepairResult:
     """@brief Outcome of repair()."""
+
+    # See Metadata for the reason of `= field()`.
 
     ## @brief Rebuilt pixels, of shape `(height, width, channels)`.
     pixels: np.ndarray = field()
@@ -186,7 +204,12 @@ def _to_codewords(protected: np.ndarray, metadata: Metadata) -> np.ndarray:
 
 
 def protect(
-    pixels: np.ndarray, *, n: int = 255, k: int = 127, seed: int = 0
+    pixels: np.ndarray,
+    *,
+    n: int = 255,
+    k: int = 127,
+    seed: int = 0,
+    color_profile: bytes | None = None,
 ) -> tuple[np.ndarray, Metadata]:
     """
     @brief Add parity rows below an image.
@@ -194,13 +217,15 @@ def protect(
     @param n Codeword length.
     @param k Data bytes per codeword. Lower values repair more and cost more.
     @param seed Seed of the interleaving.
+    @param color_profile Optional ICC profile, kept in the metadata.
     @return The protected pixels and the metadata needed to repair them.
     @throws ValueError If the pixels or the parameters are invalid.
     """
     if pixels.ndim != 3 or pixels.dtype != np.uint8:
         raise ValueError("expected uint8 pixels of shape (height, width, channels)")
     height, width, channels = pixels.shape
-    metadata = Metadata(height, width, channels, n, k, seed, _hash(pixels))
+    icc_profile = base64.b64encode(color_profile).decode("ascii") if color_profile else None
+    metadata = Metadata(height, width, channels, n, k, seed, _hash(pixels), icc_profile=icc_profile)
 
     data = np.zeros(metadata.blocks * k, dtype=np.uint8)
     data[: pixels.size] = pixels.reshape(-1)

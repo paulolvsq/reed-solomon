@@ -8,10 +8,18 @@ import sys
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageCms
 
 from reed_solomon.cli import main
-from reed_solomon.images import load_mask, load_pixels, sample_image, save_mask, save_pixels
+from reed_solomon.images import (
+    load_color_profile,
+    load_mask,
+    load_pixels,
+    match_channels,
+    sample_image,
+    save_mask,
+    save_pixels,
+)
 
 
 @pytest.fixture
@@ -34,8 +42,12 @@ def test_full_workflow(picture, tmp_path, capsys):
     assert "SUCCESS" in capsys.readouterr().out
 
     # 35% of damage is too much when its position is not given.
-    assert main(repair) == 1
-    assert "FAILURE" in capsys.readouterr().err
+    assert main([*repair, "--force"]) == 1
+    output = capsys.readouterr()
+    assert "FAILURE" in output.err
+    assert "beyond repair" in output.err
+    assert "Incomplete image" in output.out
+    assert "Restored image" not in output.out
 
 
 @pytest.mark.parametrize("options", [[], ["--blind"], ["--kind", "original"]])
@@ -114,3 +126,132 @@ def test_unusual_formats(tmp_path):
     Image.fromarray(np.zeros((4, 4), dtype=np.uint16)).save(path)
     with pytest.raises(ValueError, match="unsupported"):
         load_pixels(path)
+
+
+# ------------------------------------------------------------- images edited by hand
+
+
+@pytest.mark.parametrize(
+    ("original_mode", "edited_mode"),
+    [("RGB", "RGBA"), ("L", "RGB"), ("L", "RGBA"), ("L", "LA"), ("LA", "RGBA")],
+)
+def test_editor_that_adds_channels(tmp_path, original_mode, edited_mode):
+    """@test An image painted in an editor is repaired even if its pixel format changed."""
+    paths = {name: tmp_path / f"{name}.png" for name in ("original", "protected", "edited", "r")}
+    Image.fromarray(sample_image(48)).convert(original_mode).save(paths["original"])
+    assert main(["protect", str(paths["original"]), str(paths["protected"])]) == 0
+
+    with Image.open(paths["protected"]) as image:
+        edited = image.convert(edited_mode)
+    color = {"RGB": (255, 0, 0), "RGBA": (255, 0, 0, 255), "LA": (255, 255)}[edited_mode]
+    edited.paste(color, (5, 10, 25, 30))
+    edited.save(paths["edited"])
+
+    metadata = str(tmp_path / "protected.json")
+    assert main(["repair", str(paths["edited"]), str(paths["r"]), "--metadata", metadata]) == 0
+    np.testing.assert_array_equal(load_pixels(paths["r"]), load_pixels(paths["original"]))
+
+
+def test_lost_channels_are_reported():
+    """@test Removing colors or transparency cannot be undone, and says so."""
+    with pytest.raises(ValueError, match="1 channels instead of 3"):
+        match_channels(np.zeros((2, 2, 1), dtype=np.uint8), 3)
+
+
+# ----------------------------------------------------------------- existing files
+
+
+def test_inputs_are_never_overwritten(picture, tmp_path, capsys):
+    """@test No command replaces a file that it reads, even with --force."""
+    protected, metadata = tmp_path / "p.png", tmp_path / "p.json"
+    assert main(["protect", str(picture), str(protected)]) == 0
+    demo_input = tmp_path / "original.png"
+    demo_input.write_bytes(picture.read_bytes())
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+
+    commands = [
+        ["protect", str(picture), str(picture), "--force"],
+        ["damage", str(protected), str(protected), "--force"],
+        ["repair", str(protected), str(protected), "--metadata", str(metadata), "--force"],
+        ["demo", str(demo_input), "--output", str(tmp_path)],
+    ]
+    for command in commands:
+        assert main(command) == 2, command
+    assert capsys.readouterr().err.count("is an input file") == len(commands)
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("existing", ["p.png", "p.json"])
+def test_other_files_need_force(picture, tmp_path, capsys, existing):
+    """@test Existing files, including the implicit .json, are only replaced with --force."""
+    (tmp_path / existing).write_text("precious")
+    command = ["protect", str(picture), str(tmp_path / "p.png")]
+    assert main(command) == 2
+    assert "--force" in capsys.readouterr().err
+    assert (tmp_path / existing).read_text() == "precious"
+    assert main([*command, "--force"]) == 0
+    assert load_pixels(tmp_path / "p.png").shape[0] > 48
+
+
+# ------------------------------------------------------------ color, size and frames
+
+
+def test_color_profile_is_kept(tmp_path):
+    """@test The ICC profile reaches the restored file, even if an editor dropped it."""
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    paths = {name: tmp_path / f"{name}.png" for name in ("photo", "p", "d", "stripped", "r")}
+    save_pixels(paths["photo"], sample_image(24), profile)
+    assert main(["protect", str(paths["photo"]), str(paths["p"])]) == 0
+    assert main(["damage", str(paths["p"]), str(paths["d"]), "--fraction", "0.05"]) == 0
+    assert load_color_profile(paths["p"]) == load_color_profile(paths["d"]) == profile
+
+    save_pixels(paths["stripped"], load_pixels(paths["d"]))
+    assert load_color_profile(paths["stripped"]) is None
+    metadata = str(tmp_path / "p.json")
+    assert main(["repair", str(paths["stripped"]), str(paths["r"]), "--metadata", metadata]) == 0
+    assert load_color_profile(paths["r"]) == profile
+
+
+def test_animations_are_refused(tmp_path, capsys):
+    """@test An animation is refused instead of silently keeping its first frame."""
+    frames = [Image.new("L", (8, 8), shade) for shade in (0, 120, 250)]
+    path = tmp_path / "animation.gif"
+    frames[0].save(path, save_all=True, append_images=frames[1:])
+    assert main(["protect", str(path), str(tmp_path / "p.png")]) == 2
+    assert "animated" in capsys.readouterr().err
+    assert not (tmp_path / "p.png").exists()
+
+
+def test_phone_photos_with_auxiliary_images_are_accepted(tmp_path):
+    """@test The main photo of a multi-picture JPEG (MPO) is read normally."""
+    path = tmp_path / "photo.mpo"
+    photo = Image.fromarray(sample_image(16))
+    photo.save(path, save_all=True, append_images=[Image.new("RGB", (8, 8))])
+    with Image.open(path) as image:
+        assert image.is_animated  # Pillow reports several frames...
+    assert load_pixels(path).shape == (16, 16, 3)  # ...but the photo is still accepted.
+
+
+def test_images_that_are_too_large(picture, tmp_path, capsys, monkeypatch):
+    """@test Oversized images give a clear error, and are never written unreadable."""
+    # 48 x 48 pixels can be opened, but the protected image, twice as large, could not.
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 48 * 48)
+    assert main(["protect", str(picture), str(tmp_path / "p.png")]) == 2
+    assert "opened again" in capsys.readouterr().err
+    assert not (tmp_path / "p.png").exists()
+
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+    assert main(["protect", str(picture), str(tmp_path / "p.png")]) == 2
+    assert "too many pixels" in capsys.readouterr().err
+
+
+def test_wrong_metadata_is_explained(tmp_path, capsys):
+    """@test When all codewords are valid but the hash differs, the message says why."""
+    for name, shade in (("a", 0), ("b", 9)):
+        save_pixels(tmp_path / f"{name}.png", np.full((8, 8, 3), shade, dtype=np.uint8))
+        assert main(["protect", str(tmp_path / f"{name}.png"), str(tmp_path / f"p{name}.png")]) == 0
+    command = ["repair", str(tmp_path / "pa.png"), str(tmp_path / "r.png")]
+    assert main([*command, "--metadata", str(tmp_path / "pb.json")]) == 1
+    error = capsys.readouterr().err
+    assert "another image" in error
+    assert "0 codewords" not in error

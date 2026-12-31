@@ -17,6 +17,13 @@ in clear, and parity last.
 2. Error locator polynomial: Berlekamp-Massey
 3. Error positions: Chien search
 4. Error values: Forney's formula
+
+@par References
+- J. L. Massey, *Shift-register synthesis and BCH decoding*, 1969
+- R. T. Chien, *Cyclic decoding procedures for BCH codes*, 1964
+- G. D. Forney, *On decoding BCH codes*, 1965
+- R. E. Blahut, *Algebraic Codes for Data Transmission*, 2003, for the version of
+  Berlekamp-Massey that handles erasures
 """
 
 from collections.abc import Iterable
@@ -38,6 +45,9 @@ class DecodeError(ValueError):
 @dataclass(frozen=True)
 class BlockResult:
     """@brief Outcome of ReedSolomon.decode_blocks()."""
+
+    # `= field()` keeps a field mandatory. It is only there for Doxygen, which
+    # ignores attributes without a value and misplaces their description.
 
     ## @brief Codewords after correction. Rows that failed are left as received.
     blocks: np.ndarray = field()
@@ -208,8 +218,36 @@ class ReedSolomon:
         return BlockResult(repaired, failed, int(np.count_nonzero(repaired != codewords)))
 
     def _error_pattern(self, syndromes: np.ndarray, erasures: np.ndarray) -> np.ndarray:
-        """
+        r"""
         @brief Compute the bytes to XOR into a codeword in order to repair it.
+
+        Each damaged byte has a *locator* @f$X_j = \alpha^{p_j}@f$, where
+        @f$p_j@f$ is its degree in the codeword, and an error value @f$Y_j@f$.
+        With `b` the first root exponent, the syndromes are
+
+        @f[ S_i = \sum_j Y_j X_j^{b+i} @f]
+
+        @par Forney's formula
+        Once the locator polynomial @f$\Lambda@f$ is known, define the
+        *evaluator* @f$\Omega(x) = S(x)\Lambda(x) \bmod x^{n-k}@f$. Summing the
+        geometric series in @f$S(x)@f$ gives
+
+        @f[ \Omega(x) = \sum_j Y_j X_j^b \prod_{i \ne j} (1 - X_i x) @f]
+
+        At @f$x = X_j^{-1}@f$ every term but one vanishes. The remaining product
+        also appears in the derivative,
+        @f$\Lambda'(X_j^{-1}) = -X_j \prod_{i \ne j} (1 - X_i X_j^{-1})@f$, so
+        dividing cancels it. The sign disappears because @f$-1 = 1@f$ here:
+
+        @f[ Y_j = X_j^{1-b} \frac{\Omega(X_j^{-1})}{\Lambda'(X_j^{-1})} @f]
+
+        @par Why the result is not checked again
+        Berlekamp-Massey returns a recurrence that generates *all* the syndromes.
+        When it has as many distinct roots as its degree, the syndromes are
+        exactly the sum above, so removing the errors sets them all to zero. The
+        result is always a valid codeword, although not necessarily the original
+        one beyond the correction limit.
+
         @param syndromes Syndromes of the codeword.
         @param erasures Indices of the erased bytes.
         @return `n` bytes, zero where the codeword is already right.
@@ -229,7 +267,7 @@ class ReedSolomon:
         if len(damaged) != degree:
             raise DecodeError("the error locator does not match real positions")
 
-        # Forney: Y = X^(1-b) * omega(1/X) / locator'(1/X), with X = alpha^p.
+        # Forney's formula, for all damaged bytes at once (see the description).
         evaluator = poly_mul(self.field, syndromes, locator)[: self.parity]
         inverses = self.field.alpha_pow(-damaged)
         values = self.field.div(
@@ -250,6 +288,20 @@ class ReedSolomon:
         polynomial is the locator @f$\Lambda(x) = \prod_i (1 - X_i x)@f$, where
         @f$X_i = \alpha^{p_i}@f$ and @f$p_i@f$ is the degree of a damaged byte.
 
+        The recurrence @f$\Lambda@f$ of length @f$L@f$ predicts each syndrome from
+        the previous ones: @f$S_r = -\sum_{i=1}^{L} \Lambda_i S_{r-i}@f$. The
+        algorithm reads the syndromes one by one:
+
+        - If the prediction is right, it keeps the recurrence.
+        - If it is wrong by @f$\Delta \ne 0@f$, it adds a multiple of `previous`, an
+          older recurrence that also failed once. The multiple is chosen so that
+          both failures cancel out, without breaking earlier predictions.
+        - The recurrence gets longer only if it is too short to explain what has
+          been read. Massey proved that without erasures, a recurrence of length
+          @f$L@f$ that fails after @f$r@f$ correct predictions must grow to at
+          least @f$r + 1 - L@f$. Each of the @f$f@f$ erasures is a root known in
+          advance, which turns this bound into @f$r + 1 + f - L@f$.
+
         @param syndromes Syndromes of the codeword.
         @param erasures Indices of the erased bytes.
         @return The locator in ascending order, without leading zeros.
@@ -264,18 +316,23 @@ class ReedSolomon:
         length = count  # Length of the current recurrence.
         locator = np.zeros(self.parity + 1, dtype=np.uint8)
         locator[: count + 1] = known
-        previous = locator.copy()  # Locator before the last length change.
+        # Locator before the last length change, divided by its discrepancy so that
+        # its failure is worth exactly 1.
+        previous = locator.copy()
 
         for step in range(count, self.parity):
             # Discrepancy: difference between the prediction and the real syndrome.
             products = self.field.mul(locator[: step + 1], syndromes[step::-1])
             discrepancy = np.bitwise_xor.reduce(products)
-            previous[1:] = previous[:-1].copy()  # Multiply by x.
+            # Multiply by x: this moves the old failure to the current syndrome.
+            previous[1:] = previous[:-1].copy()
             previous[0] = 0
             if discrepancy == 0:
                 continue
+            # The old failure, scaled to the discrepancy, cancels the new one.
             updated = locator ^ self.field.mul(discrepancy, previous)
-            if 2 * length <= step + count:  # The recurrence is too short: extend it.
+            # Grow only if the bound step + 1 + count - length exceeds the length.
+            if 2 * length <= step + count:
                 length = step + 1 + count - length
                 previous = self.field.div(locator, discrepancy)
             locator = updated

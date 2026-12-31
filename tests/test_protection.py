@@ -133,6 +133,13 @@ def test_metadata_survives_json(protected):
     assert Metadata.from_json(metadata.to_json()) == metadata
 
 
+def test_metadata_without_color_profile_is_readable(protected):
+    """@test Files written before the color profile was added are still accepted."""
+    fields = json.loads(protected[1].to_json())
+    del fields["icc_profile"]
+    assert Metadata.from_json(json.dumps(fields)) == protected[1]
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -144,6 +151,8 @@ def test_metadata_survives_json(protected):
         {"seed": -1},
         {"sha256": None},
         {"surprise": 1},
+        {"icc_profile": 3},
+        {"icc_profile": "not base64!"},
     ],
     ids=lambda change: next(iter(change)),
 )

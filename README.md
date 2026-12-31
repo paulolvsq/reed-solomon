@@ -50,7 +50,9 @@ reed-solomon damage protected.png damaged.png --fraction 0.35
 reed-solomon repair damaged.png restored.png --metadata protected.json --mask damaged.mask.png
 ```
 
-You can replace step 2 with any image editor: paint over up to about 15% of `protected.png`, keep its size, save it as PNG, and run `repair` without `--mask`.
+You can replace step 2 with any image editor: paint over up to about 15% of `protected.png`, keep its size, save it as PNG, and run `repair` without `--mask`. It does not matter if the editor adds an alpha channel or saves a grayscale image as RGB. Avoid this with partly transparent originals, because editors may alter the colors of transparent pixels.
+
+`protect`, `damage` and `repair` never overwrite an existing file, unless you add `--force`. `demo` replaces its own earlier results. No command ever overwrites its input files.
 
 `repair` exits with status 0 only if the result is identical to the original. Run `reed-solomon <command> --help` for all options.
 
@@ -72,7 +74,13 @@ assert code.decode(word) == b"Hello, Voyager!!"
 
 Two points define a line. If you send five points of the same line and one arrives wrong, the other four still agree, so the wrong one stands out and can be corrected.
 
-Reed-Solomon does this with polynomials of higher degree. The `k` data bytes define a polynomial, and `n - k` redundant *parity* bytes are added. The result, a *codeword* of `n` bytes, can be repaired as long as:
+Reed-Solomon applies the same principle to polynomials of higher degree: it makes them satisfy more conditions than necessary, so that damage breaks some of them. In the version used here, the message is not a list of points but the *coefficients* of the polynomial:
+
+1. The `k` data bytes are the first coefficients.
+2. The encoder computes `n - k` more coefficients, the *parity* bytes, so that the whole polynomial equals **zero at `n - k` points chosen in advance**.
+3. The receiver evaluates the polynomial at those points. Any result other than zero reveals damage, and gives one equation to locate and repair it.
+
+The result, a *codeword* of `n` bytes, can be repaired as long as:
 
 > 2 × errors + erasures ≤ n − k
 
@@ -94,12 +102,26 @@ Every non-zero element is a power of α = 2, so products can be computed by addi
 
 The *generator polynomial* g(x) = (x − 1)(x − α)(x − α²)… has n − k roots. The encoder divides the data, shifted by n − k places, by g(x) and appends the remainder. Every codeword is then a multiple of g(x), and the data stays readable at the front.
 
+This is the principle described above: a polynomial is a multiple of g(x) exactly when it is zero at every root of g(x). The roots 1, α, α²… are the points chosen in advance.
+
 ### Decoding
 
 1. **Syndromes.** Evaluate the received polynomial at the roots of g(x). All zeros means a valid codeword. Otherwise the values depend only on the errors, not on the data.
 2. **Berlekamp-Massey.** Find the shortest recurrence that generates the syndromes. It gives the *error locator*, a polynomial whose roots encode the damaged positions. Known erasures are used as a starting point.
 3. **Chien search.** Test every position to find those roots.
 4. **Forney's formula.** Compute the value to XOR into each damaged byte.
+
+### A worked example
+
+Take the data `1 2 3` and two parity bytes. All operations are in GF(2⁸).
+
+- **Encoding.** The roots are 1 and α = 2, so g(x) = (x − 1)(x − 2) = x² + 3x + 2. The remainder of the division is `4 4`, and the codeword is `1 2 3 4 4`, that is x⁴ + 2x³ + 3x² + 4x + 4.
+- **Damage.** The second byte changes from 2 to 7. The receiver gets `1 7 3 4 4` and knows neither where nor how large the error is.
+- **Syndromes.** At x = 1 the polynomial gives S₀ = 1 ⊕ 7 ⊕ 3 ⊕ 4 ⊕ 4 = 5. At x = 2 it gives S₁ = 40. They are not zero, so there is an error.
+- **Position.** An error of value Y on the coefficient of xᵖ adds Y to S₀ and Y·2ᵖ to S₁. So 2ᵖ = S₁ / S₀ = 40 / 5 = 8, and p = 3: the coefficient of x³, which is the second byte.
+- **Value.** Y = S₀ = 5, and 7 ⊕ 5 = 2. The byte is repaired.
+
+Two equations gave two unknowns, the position and the value. This is why an error costs two parity bytes and an erasure, whose position is known, only one. With several errors the equations are mixed together, and Berlekamp-Massey, Chien and Forney are needed to separate them.
 
 ### From codewords to images
 
@@ -119,10 +141,12 @@ Erasing the original picture entirely is a special case. Each codeword loses exa
 ### Limits
 
 - **Redundancy is not magic.** The parity contains as much information as the image. Without it, nothing can be rebuilt.
-- **The `.json` file must stay intact.** It holds the image size, the seed and the hash.
+- **The `.json` file must stay intact.** It holds the image size, the seed, the hash and the color profile.
 - **Pixels must not move.** Resizing, cropping or saving as JPEG changes nearly every byte.
 - **Too much damage can go unnoticed by the code itself**, which may find another valid codeword. The SHA-256 of the original pixels catches this.
-- **Pixels are restored, not the file.** The PNG file may differ in compression and metadata.
+- **Pixels are restored, not the file.** The ICC color profile is kept too, but the PNG file may differ in compression and other metadata.
+- **One still image, 8 bits per channel.** Animated images, multi-page files, 16-bit and CMYK images are refused.
+- **The size is limited.** Pillow refuses images above about 179 million pixels. This applies to the protected image, which is about twice as large as the original.
 
 ### QR codes and space links
 

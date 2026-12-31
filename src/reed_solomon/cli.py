@@ -5,18 +5,20 @@
 @par Exit status
 - 0: success. For `repair` and `demo`, the image is identical to the original.
 - 1: the image could not be rebuilt exactly.
-- 2: invalid arguments or files.
+- 2: invalid arguments or files, or an output file that already exists.
 """
 
 import argparse
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from .damage import KINDS, apply_damage, damage_mask, original_area_mask
 from .images import (
+    load_color_profile,
     load_mask,
     load_pixels,
+    match_channels,
     sample_image,
     save_mask,
     save_pixels,
@@ -25,15 +27,38 @@ from .images import (
 from .protection import Metadata, RepairResult, protect, repair
 
 
+def _check_outputs(outputs: Iterable[Path], inputs: Iterable[Path], force: bool) -> None:
+    """
+    @brief Refuse to destroy existing files, before any computation starts.
+    @param outputs Files about to be written.
+    @param inputs Files read by the command. They are never overwritten.
+    @param force Whether other existing files may be overwritten.
+    @throws ValueError If a file would be lost.
+    """
+    existing_inputs = [path for path in inputs if path.exists()]
+    for output in outputs:
+        if not output.exists():
+            continue
+        # samefile() also recognises links and names that differ only by case.
+        if any(output.samefile(path) for path in existing_inputs):
+            raise ValueError(f"{output} is an input file and would be overwritten")
+        if not force:
+            raise ValueError(f"{output} already exists, use --force to overwrite it")
+
+
 def _protect(args: argparse.Namespace) -> int:
     """
     @brief Run the `protect` command.
     @param args Parsed arguments.
     @return Exit status.
     """
-    protected, metadata = protect(load_pixels(args.image), k=args.k, seed=args.seed)
-    save_pixels(args.output, protected)
     metadata_path = args.output.with_suffix(".json")
+    _check_outputs([args.output, metadata_path], [args.image], args.force)
+    profile = load_color_profile(args.image)
+    protected, metadata = protect(
+        load_pixels(args.image), k=args.k, seed=args.seed, color_profile=profile
+    )
+    save_pixels(args.output, protected, profile)
     metadata_path.write_text(metadata.to_json(), encoding="utf-8")
     print(f"Protected image: {args.output}")
     print(f"Metadata, needed for the repair: {metadata_path}")
@@ -46,10 +71,11 @@ def _damage(args: argparse.Namespace) -> int:
     @param args Parsed arguments.
     @return Exit status.
     """
+    mask_path = args.output.with_suffix(".mask.png")
+    _check_outputs([args.output, mask_path], [args.image], args.force)
     pixels = load_pixels(args.image)
     mask = damage_mask(pixels.shape[:2], args.fraction, args.kind, args.seed)
-    save_pixels(args.output, apply_damage(pixels, mask))
-    mask_path = args.output.with_suffix(".mask.png")
+    save_pixels(args.output, apply_damage(pixels, mask), load_color_profile(args.image))
     save_mask(mask_path, mask)
     print(f"Damaged image: {args.output} ({mask.mean():.1%} of the pixels destroyed)")
     print(f"Mask of the destroyed pixels: {mask_path}")
@@ -62,11 +88,14 @@ def _repair(args: argparse.Namespace) -> int:
     @param args Parsed arguments.
     @return Exit status.
     """
+    inputs = [args.image, args.metadata, *([args.mask] if args.mask else [])]
+    _check_outputs([args.output], inputs, args.force)
     metadata = Metadata.from_json(args.metadata.read_text(encoding="utf-8"))
     mask = load_mask(args.mask) if args.mask else None
-    result = repair(load_pixels(args.image), metadata, mask)
-    save_pixels(args.output, result.pixels)
-    print(f"Restored image: {args.output}")
+    pixels = match_channels(load_pixels(args.image), metadata.channels)
+    result = repair(pixels, metadata, mask)
+    save_pixels(args.output, result.pixels, metadata.color_profile)
+    print(f"{'Restored' if result.identical else 'Incomplete'} image: {args.output}")
     return _report(result)
 
 
@@ -76,8 +105,15 @@ def _demo(args: argparse.Namespace) -> int:
     @param args Parsed arguments.
     @return Exit status.
     """
+    folder = args.output
+    names = ("original", "protected", "damaged", "damaged.mask", "restored", "overview")
+    outputs = [folder / f"{name}.png" for name in names] + [folder / "protected.json"]
+    # The folder belongs to the demo, so earlier results are replaced.
+    _check_outputs(outputs, [args.image] if args.image else [], force=True)
+
     original = load_pixels(args.image) if args.image else sample_image()
-    protected, metadata = protect(original)
+    profile = load_color_profile(args.image) if args.image else None
+    protected, metadata = protect(original, color_profile=profile)
 
     if args.kind == "original":
         mask = original_area_mask(protected.shape[:2], len(original))
@@ -89,14 +125,13 @@ def _demo(args: argparse.Namespace) -> int:
     damaged = apply_damage(protected, mask)
     result = repair(damaged, metadata, None if args.blind else mask)
 
-    folder = args.output
     folder.mkdir(parents=True, exist_ok=True)
-    save_pixels(folder / "original.png", original)
-    save_pixels(folder / "protected.png", protected)
+    save_pixels(folder / "original.png", original, profile)
+    save_pixels(folder / "protected.png", protected, profile)
     (folder / "protected.json").write_text(metadata.to_json(), encoding="utf-8")
-    save_pixels(folder / "damaged.png", damaged)
+    save_pixels(folder / "damaged.png", damaged, profile)
     save_mask(folder / "damaged.mask.png", mask)
-    save_pixels(folder / "restored.png", result.pixels)
+    save_pixels(folder / "restored.png", result.pixels, profile)
     panels = [
         ("Original", original),
         ("Protected", protected),
@@ -121,11 +156,12 @@ def _report(result: RepairResult) -> int:
     if result.identical:
         print("SUCCESS: the restored image is identical to the original (SHA-256 match)")
         return 0
-    print(
-        f"FAILURE: the restored image differs from the original, "
-        f"{result.failed_blocks} codewords are beyond repair",
-        file=sys.stderr,
-    )
+    if result.failed_blocks:
+        reason = f"{result.failed_blocks} codewords are beyond repair"
+    else:
+        # Every codeword is valid, but the hash proves that some are not the original.
+        reason = "there is too much damage, or the .json file belongs to another image"
+    print(f"FAILURE: the result differs from the original: {reason}", file=sys.stderr)
     return 1
 
 
@@ -138,8 +174,10 @@ def _parser() -> argparse.ArgumentParser:
         prog="reed-solomon", description="Rebuild damaged images with Reed-Solomon codes."
     )
     commands = parser.add_subparsers(required=True, metavar="command")
+    force = argparse.ArgumentParser(add_help=False)
+    force.add_argument("--force", action="store_true", help="overwrite existing output files")
 
-    command = commands.add_parser("protect", help="add parity rows below an image")
+    command = commands.add_parser("protect", parents=[force], help="add parity rows below an image")
     command.add_argument("image", type=Path, help="image to protect")
     command.add_argument("output", type=Path, help="protected image (.png)")
     command.add_argument(
@@ -148,7 +186,9 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--seed", type=int, default=0, help="interleaving seed (default: 0)")
     command.set_defaults(run=_protect)
 
-    command = commands.add_parser("damage", help="destroy part of a protected image")
+    command = commands.add_parser(
+        "damage", parents=[force], help="destroy part of a protected image"
+    )
     command.add_argument("image", type=Path, help="protected image")
     command.add_argument("output", type=Path, help="damaged image (.png)")
     command.add_argument("--kind", choices=KINDS, default="rectangle", help="shape of the damage")
@@ -158,7 +198,7 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--seed", type=int, default=0, help="position seed (default: 0)")
     command.set_defaults(run=_damage)
 
-    command = commands.add_parser("repair", help="rebuild the original image")
+    command = commands.add_parser("repair", parents=[force], help="rebuild the original image")
     command.add_argument("image", type=Path, help="damaged protected image")
     command.add_argument("output", type=Path, help="restored image (.png)")
     command.add_argument(

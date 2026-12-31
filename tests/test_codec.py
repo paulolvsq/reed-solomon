@@ -224,6 +224,25 @@ def test_undetected_wrong_decoding_exists():
     assert outcomes == {False}
 
 
+def test_accepted_results_are_always_codewords():
+    """
+    @test Whatever is received, a result that is not a failure has zero syndromes.
+
+    This checks the proof given in ReedSolomon._error_pattern(), which explains why
+    the decoder does not verify its own result.
+    """
+    rng = np.random.default_rng(11)
+    for n, k, first_root in ((255, 251, 0), (255, 250, 112), (60, 54, 1)):
+        code = ReedSolomon(n, k, first_root=first_root)
+        received = rng.integers(0, 256, (600, n), dtype=np.uint8)
+        erased = np.zeros(received.shape, dtype=bool)
+        for row, mask in enumerate(erased):
+            mask[rng.choice(n, row % (n - k + 1), replace=False)] = True
+        result = code.decode_blocks(received, erased)
+        assert 0 < result.failed.sum() < len(received)  # Both outcomes are exercised.
+        assert not code.syndromes(result.blocks[~result.failed]).any()
+
+
 # --------------------------------------------------------------------- block interface
 
 
